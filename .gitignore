@@ -4,3 +4,8 @@ QuotaMeter.app/
 *.log
 .build_trigger
 /tmp/
+.xbuild/
+.build/
+Payload/
+ios/.build/
+ios/.xbuild/

@@ -8,7 +8,10 @@ import AppKit
 // a codex:// deep link therefore wakes the ChatGPT app and jumps
 // straight to that conversation; an https://chatgpt.com link is first
 // handed to the ChatGPT app and falls back to the default browser
-// if the app rejects it.
+// if the app rejects it. Muse conversations deliberately do NOT
+// live here (user call 2026-11-10: the two families must not mix
+// or affect each other) — they have their own per-account lists in
+// the Muse panel, stored and edited separately.
 // Links are stored as JSON in UserDefaults under "qm_links".
 // Add links in the editor: in the ChatGPT/Codex app, use a chat's
 // "copy deep link" if available, or paste the chatgpt.com URL.
@@ -43,15 +46,55 @@ final class ShortcutsController {
             let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.chatgpt")
                 ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex")
             if let appURL = appURL {
-                let cfg = NSWorkspace.OpenConfiguration()
-                cfg.activates = true
-                NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg) { _, error in
-                    if error != nil { NSWorkspace.shared.open(url) }
-                }
+                deliver(url, to: appURL)
                 return
             }
         }
+        // App deep links (codex:// …) get the same cold-start treatment.
+        // Plain web links open in the browser, which lands on the page
+        // correctly even from a cold launch, so they skip this.
+        if let scheme = url.scheme, scheme != "http" && scheme != "https",
+           let appURL = NSWorkspace.shared.urlForApplication(toOpen: url) {
+            deliver(url, to: appURL)
+            return
+        }
         NSWorkspace.shared.open(url)
+    }
+
+    /// Deliver a link to its app. A cold launch swallows the
+    /// navigation — the app comes up on its home view and the link is
+    /// lost, which is why a second click used to be needed. When the
+    /// app was not running, deliver the link once more after it has
+    /// had a few seconds to come up. onError replaces the default
+    /// browser fallback (Muse links fall back to the account's web
+    /// window instead) and fires at most once.
+    static func deliver(_ url: URL, to appURL: URL, onError: (() -> Void)? = nil) {
+        let bid = Bundle(url: appURL)?.bundleIdentifier
+        let wasRunning = bid.map { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty } ?? true
+        var fellBack = false
+        func openOnce() {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg) { _, error in
+                guard error != nil else { return }
+                if let onError = onError {
+                    if !fellBack { fellBack = true; onError() }
+                } else {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        openOnce()
+        guard !wasRunning, let bid = bid else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            if NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty {
+                // Still coming up (large app, cold disk): one last
+                // delivery a few seconds later, which lands either way.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { openOnce() }
+            } else {
+                openOnce()
+            }
+        }
     }
 
     static func openEditor() {

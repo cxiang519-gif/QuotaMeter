@@ -2,6 +2,9 @@ import AppKit
 import ServiceManagement
 import UserNotifications
 import WebKit
+import IOKit
+import IOKit.ps
+import CoreWLAN
 
 // QuotaMeter: tiny menu bar meter for Codex + Muse (muse.ai) quotas.
 // - Muse: POST muse.ai fetchSubscriptionAction with a manually pasted Cookie
@@ -14,7 +17,7 @@ import WebKit
 //   window (ring + numbers). Panels use bars, and close on any outside click.
 // - Notifications: reset credits expiring (3d/1d), any window under 15%,
 //   and window resets. Codex panel predicts time-to-exhaustion while active.
-// - Muse: a second account (qm_cookie2) can be monitored too; hovering the
+// - Muse: several accounts can be monitored (dev43 roster); hovering the
 //   M item swaps the ring between accounts, the panel lists both.
 // - Conversation shortcuts live in shortcuts.swift (user-picked links).
 // - Codex panel can ping with "你好" to anchor each new 5h window early:
@@ -25,10 +28,112 @@ import WebKit
 // Secrets are never logged. The Muse cookie lives only in UserDefaults.
 
 let kCookieKey = "qm_cookie"
+/// The subscription server-action ID belongs to the site's
+/// current deploy, not to any account's session: it is shared by
+/// all clients and validated on every use (a stale ID answers
+/// 404 "server action not found", which clears and rediscovers).
+/// Cookie changes therefore must NOT clear it — dev49 removed
+/// three such clears after one account's Chrome import wiped the
+/// cache and every account's rediscovery failed at once
+/// (2026-11-15 01:37, site had moved to immutable chunk paths).
 let kActionKey = "qm_action_id"
 let kCookie2Key = "qm_cookie2"
+let kCookieMode1Key = "qm_cookie_mode1"
+let kCookieMode2Key = "qm_cookie_mode2"
+let kChromeProfile1Key = "qm_chrome_profile1"
+let kChromeProfile2Key = "qm_chrome_profile2"
+
+// MARK: - Muse account roster (dev43)
+//
+// Through dev42 the app had exactly two hard-coded Muse slots.
+// dev43 makes the roster a list: the roster itself (account ids +
+// web-store UUIDs) lives in qm_accounts_v3, and every per-account
+// setting lives under a key derived from the account id. First
+// launch migrates the two legacy slots as accounts a1/a2, COPYING
+// their legacy values into the new keys; the legacy keys are left
+// untouched, so rolling back to dev42 loses nothing.
+struct QMClaudeAccount { let id: String; var storeID: String }
+
+private let kAccountsKey = "qm_accounts_v3"
+private var claudeAccountsCache: [QMClaudeAccount]?
+
+func claudeAccounts() -> [QMClaudeAccount] {
+    if let c = claudeAccountsCache { return c }
+    let d = UserDefaults.standard
+    if let data = d.data(forKey: kAccountsKey),
+       let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: String]] {
+        let list = raw.compactMap { r -> QMClaudeAccount? in
+            guard let id = r["id"], let store = r["store"] else { return nil }
+            return QMClaudeAccount(id: id, storeID: store)
+        }
+        if !list.isEmpty { claudeAccountsCache = list; return list }
+    }
+    // Migration from the two legacy slots (values copied, not moved).
+    func legacyStoreID(_ key: String) -> String {
+        if let v = d.string(forKey: key), UUID(uuidString: v) != nil { return v }
+        return UUID().uuidString
+    }
+    let list = [QMClaudeAccount(id: "a1", storeID: legacyStoreID("qm_webstore_1")),
+                QMClaudeAccount(id: "a2", storeID: legacyStoreID("qm_webstore_2"))]
+    saveClaudeAccounts(list)
+    func copyValue(_ legacy: String, _ new: String) {
+        if d.object(forKey: new) == nil, let v = d.object(forKey: legacy) { d.set(v, forKey: new) }
+    }
+    copyValue(kCookieKey, claudeCookieKey("a1")); copyValue(kCookie2Key, claudeCookieKey("a2"))
+    copyValue(kCookieMode1Key, "qm_cookie_mode_a1"); copyValue(kCookieMode2Key, "qm_cookie_mode_a2")
+    copyValue(kChromeProfile1Key, "qm_chrome_profile_a1"); copyValue(kChromeProfile2Key, "qm_chrome_profile_a2")
+    copyValue("qm_claude_name1", "qm_claude_name_a1"); copyValue("qm_claude_name2", "qm_claude_name_a2")
+    copyValue("qm_claude_surface1", "qm_claude_surface_a1"); copyValue("qm_claude_surface2", "qm_claude_surface_a2")
+    copyValue("qm_claude_links1", "qm_claude_links_a1"); copyValue("qm_claude_links2", "qm_claude_links_a2")
+    logLine("accounts migrated: \(list.count) (legacy keys kept)")
+    return list
+}
+
+func saveClaudeAccounts(_ list: [QMClaudeAccount]) {
+    let raw = list.map { ["id": $0.id, "store": $0.storeID] }
+    if let data = try? JSONSerialization.data(withJSONObject: raw) {
+        UserDefaults.standard.set(data, forKey: kAccountsKey)
+    }
+    claudeAccountsCache = list
+}
+
+func claudeCookieKey(_ id: String) -> String { "qm_cookie_" + id }
+
+func claudeAccountID(at index: Int) -> String? {
+    let list = claudeAccounts()
+    return list.indices.contains(index) ? list[index].id : nil
+}
+
+/// Cookie source for a Muse account: "manual" (default, pasted
+/// by hand), "auto" (imported from Chrome on auth failure or on
+/// demand — CodexBar's Automatic mode, which the first build
+/// skipped; see cookieimport.swift), or "web" (dev43: the account
+/// lives in its own web window; the fetch cookie is harvested from
+/// that window's data store, so no browser profile is involved).
+func claudeCookieMode(_ slot: Int) -> String {
+    guard let id = claudeAccountID(at: slot) else { return "manual" }
+    return UserDefaults.standard.string(forKey: "qm_cookie_mode_" + id) ?? "manual"
+}
+
+/// The Chrome profile folder an account's Automatic mode reads from.
+func claudeChromeProfile(_ slot: Int) -> String? {
+    guard let id = claudeAccountID(at: slot) else { return nil }
+    let v = UserDefaults.standard.string(forKey: "qm_chrome_profile_" + id)
+    return (v?.isEmpty == false) ? v : nil
+}
 let kUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+/// dev40: the web window poses as Safari. Under the Chrome UA,
+/// muse.ai serves spaces a data:-document bootstrap whose blob:
+/// document has an opaque origin (blob:null/...) and never loads
+/// in WKWebView — the CVM handshake times out (probe, 2026-11-12).
+/// Under the Safari UA the bundle arrives directly as a
+/// blob:https://muse.ai document and loads fine.
+let kSafariUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 let kOrigin = "https://muse.ai"
+/// Account identity colours by roster position (dev43: was just
+/// blue/purple for the two hard-coded slots).
+let kClaudePalette: [NSColor] = [.systemBlue, .systemPurple, .systemOrange, .systemGreen,
+                                 .systemRed, .systemTeal, .systemPink, .systemIndigo]
 
 func logLine(_ s: String) {
     let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
@@ -39,6 +144,20 @@ func logLine(_ s: String) {
         h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
     } else {
         try? line.write(to: file, atomically: true, encoding: .utf8)
+    }
+}
+
+// Keep the app log bounded (dev61): at launch, if it passed 2 MB,
+// roll it to quotameter.log.old (one generation). Launch-only check,
+// so logLine itself stays exactly as cheap as before.
+func rotateLogIfNeeded() {
+    let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+    let file = dir.appendingPathComponent("quotameter.log")
+    let old = dir.appendingPathComponent("quotameter.log.old")
+    let size = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? Int ?? 0
+    if size > 2_000_000 {
+        try? FileManager.default.removeItem(at: old)
+        try? FileManager.default.moveItem(at: file, to: old)
     }
 }
 
@@ -98,6 +217,27 @@ func fmtTokens(_ n: Int) -> String {
 func fmtMoney(_ v: Double) -> String { String(format: "$%.2f", v) }
 
 /// Top-up pool sizes: Chinese renders in 亿, other languages via fmtTokens.
+/// Panel-grade pool figure. The coarse 亿 rounding hides real
+/// movement (a million tokens is only 0.01 亿), so after a click —
+/// in the panel — the pool shows 亿 to 4 decimals (10k-token
+/// granularity, trailing zeros trimmed); other languages get the
+/// grouped integer. The menu bar keeps the coarse form.
+func fmtPoolPrecise(_ v: Double) -> String {
+    if currentLang == .zh, v >= 100_000_000 {
+        var t = String(format: "%.4f", v / 100_000_000)
+        while t.hasSuffix("0") { t.removeLast() }
+        if t.hasSuffix(".") { t.removeLast() }
+        return t + " 亿"
+    }
+    if currentLang != .zh {
+        let nf = NumberFormatter()
+        nf.numberStyle = .decimal
+        nf.locale = currentLocale
+        if let g = nf.string(from: NSNumber(value: Int64(v))) { return g }
+    }
+    return fmtPoolTokens(v)
+}
+
 func fmtPoolTokens(_ v: Double) -> String {
     if currentLang == .zh, v >= 100_000_000 {
         let y = v / 100_000_000
@@ -135,7 +275,7 @@ func appIconImage(bundleIds: [String], fallbackSymbol: String) -> NSImage {
 /// the remaining-amount ring. The icon is a full-colour image, so it reads
 /// as a separate layer from the thin arc instead of blurring into it the
 /// way a line-glyph did.
-func ringIconImage(remaining: Double?, icon: NSImage) -> NSImage {
+func ringIconImage(remaining: Double?, icon: NSImage, badge: (ch: String, color: NSColor)? = nil) -> NSImage {
     let size: CGFloat = 22
     let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { _ in
         let center = NSPoint(x: size / 2, y: size / 2)
@@ -163,6 +303,26 @@ func ringIconImage(remaining: Double?, icon: NSImage) -> NSImage {
         NSBezierPath(ovalIn: rect).addClip()
         icon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
         NSGraphicsContext.restoreGraphicsState()
+        if let badge {
+            // Account badge: a coloured disc with the account's
+            // initial, pinned to the icon's bottom-right corner —
+            // the universal "this is an account" marker, so the
+            // title no longer needs a name prefix.
+            let bd: CGFloat = 10.5
+            let brect = NSRect(x: size - bd - 0.5, y: 0.5, width: bd, height: bd)
+            badge.color.setFill()
+            NSBezierPath(ovalIn: brect).fill()
+            NSColor.white.withAlphaComponent(0.9).setStroke()
+            let ringB = NSBezierPath(ovalIn: brect.insetBy(dx: 0.5, dy: 0.5))
+            ringB.lineWidth = 1
+            ringB.stroke()
+            let ps = NSMutableParagraphStyle(); ps.alignment = .center
+            let astr = NSAttributedString(string: badge.ch, attributes: [
+                .font: NSFont.systemFont(ofSize: 7, weight: .bold),
+                .foregroundColor: NSColor.white, .paragraphStyle: ps])
+            let th = astr.size().height
+            astr.draw(in: NSRect(x: brect.minX, y: brect.minY + (bd - th) / 2 - 0.5, width: bd, height: th))
+        }
         return true
     }
     img.isTemplate = false
@@ -267,8 +427,16 @@ final class BarRow: NSView {
         ])
     }
     required init?(coder: NSCoder) { fatalError() }
-    func setData(title: String, remaining: Double?, sub: String) {
-        titleL.stringValue = title
+    func setData(title: String, remaining: Double?, sub: String, dot: NSColor? = nil) {
+        if let dot {
+            let s = NSMutableAttributedString(string: "● ", attributes: [
+                .font: NSFont.systemFont(ofSize: 9, weight: .medium), .foregroundColor: dot])
+            s.append(NSAttributedString(string: title, attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .medium), .foregroundColor: NSColor.labelColor]))
+            titleL.attributedStringValue = s
+        } else {
+            titleL.stringValue = title
+        }
         if let r = remaining {
             pctL.stringValue = "\(Int(r.rounded()))%"
             bar.fraction = r / 100
@@ -278,6 +446,60 @@ final class BarRow: NSView {
             bar.fraction = 0
         }
         subL.stringValue = sub
+    }
+}
+
+// Brightness follow bar (dev65; restyled dev66 to replicate the
+// Control Center Displays module in the user's screenshot): a
+// frosted-glass card (the panel's content view is a visual-effect
+// view) carrying the display's name and a thick capsule slider --
+// white fill whose rounded end is the thumb, translucent
+// remainder, sun glyphs at both ends. This view draws only the
+// title and the slider; the card itself is the effect view.
+final class BrightBarView: NSView {
+    var value: Float = 0 { didSet { needsDisplay = true } }
+    var title: String = "" { didSet { needsDisplay = true } }
+    override func draw(_ dirty: NSRect) {
+        if !title.isEmpty {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 14.5, weight: .semibold),
+                .foregroundColor: NSColor.white,
+            ]
+            NSAttributedString(string: title, attributes: attrs).draw(at: NSPoint(x: 14, y: bounds.maxY - 22))
+        }
+        let cy: CGFloat = 21
+        // Symbol-configuration rendering (dev67): drawing a raw
+        // symbol image into a fixed rect shrinks the glyph inside
+        // its padding; configuring the point size and drawing at
+        // natural size matches how the system itself renders them
+        // in Control Center.
+        func sun(_ name: String, _ pt: CGFloat, _ cx: CGFloat) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: pt, weight: .regular, scale: .large)
+            guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else { return }
+            let sz = img.size
+            let r = NSRect(x: cx - sz.width / 2, y: cy - sz.height / 2, width: sz.width, height: sz.height)
+            img.draw(in: r)
+            NSColor.white.setFill()
+            r.fill(using: .sourceAtop)
+        }
+        sun("sun.min.fill", 12, 24)
+        sun("sun.max.fill", 16, bounds.maxX - 33)
+        // Thin track (dev68): the menu-bar Display module in the
+        // user's screenshot uses a slim 6 pt slider -- white fill,
+        // translucent remainder, no capsule thumb. (The thick
+        // capsule in the expanded Displays module was the wrong
+        // reference surface.)
+        let tx0: CGFloat = 45, tx1: CGFloat = bounds.maxX - 48
+        let trackRect = NSRect(x: tx0, y: cy - 2.25, width: tx1 - tx0, height: 4.5)
+        NSColor.white.withAlphaComponent(0.35).setFill()
+        NSBezierPath(roundedRect: trackRect, xRadius: 2.25, yRadius: 2.25).fill()
+        let v = CGFloat(max(0, min(1, value)))
+        let fw = (tx1 - tx0) * v
+        if fw > 1 {
+            let fr = NSRect(x: tx0, y: cy - 2.25, width: max(fw, 4.5), height: 4.5)
+            NSColor.white.withAlphaComponent(0.95).setFill()
+            NSBezierPath(roundedRect: fr, xRadius: 2.25, yRadius: 2.25).fill()
+        }
     }
 }
 
@@ -349,6 +571,68 @@ final class ShareStripView: NSView {
             if x >= r.maxX { break }
         }
         NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+/// Small donut gauge for the system panel header — same visual family
+/// as the menu-bar quota rings. Supports a second stacked arc segment
+/// and an SF Symbol (or fallback bolt) in the center.
+final class RingGaugeView: NSView {
+    var value: Double = 0 { didSet { needsDisplay = true } }
+    var color: NSColor = .systemBlue { didSet { needsDisplay = true } }
+    var value2: Double = 0 { didSet { needsDisplay = true } }
+    var color2: NSColor = .clear { didSet { needsDisplay = true } }
+    var symbolName: String? = nil { didSet { needsDisplay = true } }
+    var symbolDim = false { didSet { needsDisplay = true } }
+    var bolt = false { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let lw: CGFloat = 4
+        let c = NSPoint(x: bounds.midX, y: bounds.midY)
+        let r = (min(bounds.width, bounds.height) - lw) / 2
+        let track = NSBezierPath()
+        track.appendArc(withCenter: c, radius: r, startAngle: 0, endAngle: 360)
+        track.lineWidth = lw
+        NSColor.tertiaryLabelColor.withAlphaComponent(0.35).setStroke()
+        track.stroke()
+        func arc(_ from: Double, _ span: Double, _ col: NSColor) {
+            guard span > 0.003 else { return }
+            let p = NSBezierPath()
+            p.appendArc(withCenter: c, radius: r, startAngle: CGFloat(90 - 360 * from),
+                        endAngle: CGFloat(90 - 360 * (from + span)), clockwise: true)
+            p.lineWidth = lw
+            p.lineCapStyle = .round
+            col.setStroke()
+            p.stroke()
+        }
+        let v = min(max(value, 0), 1)
+        arc(0, v, color)
+        arc(v, min(max(value2, 0), 1 - v), color2)
+        if let name = symbolName, let base = NSImage(systemSymbolName: name, accessibilityDescription: nil) {
+            let img = base.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)) ?? base
+            // Aspect-fit: glyphs like the wide battery or the tall plug
+            // must keep their own proportions, never squash to a square.
+            let box = bounds.width * 0.62
+            let sz = img.size
+            let scale = (sz.width > 0 && sz.height > 0) ? min(box / sz.width, box / sz.height) : 1
+            let w = sz.width * scale, h = sz.height * scale
+            let rect = NSRect(x: c.x - w / 2, y: c.y - h / 2, width: w, height: h)
+            img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+            (symbolDim ? NSColor.tertiaryLabelColor : NSColor.labelColor.withAlphaComponent(0.75)).setFill()
+            rect.fill(using: .sourceAtop)
+        } else if bolt {
+            let b = NSBezierPath()
+            let pts: [(CGFloat, CGFloat)] = [(0.56, 1), (0.18, 0.42), (0.4, 0.42), (0.3, 0), (0.78, 0.56), (0.54, 0.56)]
+            let w = bounds.width * 0.34, h = bounds.height * 0.34
+            let ox = c.x - w / 2, oy = c.y - h / 2
+            for (i, p) in pts.enumerated() {
+                let pt = NSPoint(x: ox + p.0 * w, y: oy + p.1 * h)
+                if i == 0 { b.move(to: pt) } else { b.line(to: pt) }
+            }
+            b.close()
+            NSColor.secondaryLabelColor.setFill()
+            b.fill()
+        }
     }
 }
 
@@ -490,6 +774,12 @@ final class ClaudeClient {
     private let cookieKey: String
     init(cookieKey: String = kCookieKey) { self.cookieKey = cookieKey }
     var cookie: String { UserDefaults.standard.string(forKey: cookieKey) ?? "" }
+    /// Account index (0/1) and the app delegate's cookie healer.
+    /// When a fetch ends in an auth failure, the healer may refresh
+    /// the stored cookie (Automatic mode); the fetch then retries
+    /// once with whatever it wrote. Nil healer = Manual mode.
+    var slot = 0
+    var healer: ((@escaping (Bool) -> Void) -> Void)?
 
     private func request(url: String, method: String, headers: [String: String], body: Data?, completion: @escaping (Int, String) -> Void) {
         var req = URLRequest(url: URL(string: url)!)
@@ -510,7 +800,7 @@ final class ClaudeClient {
 
     private func chunkPaths(_ text: String) -> [String] {
         var seen = Set<String>(); var out: [String] = []
-        for m in regexAll("static/chunks/[\\w~.-]+\\.js", in: text) {
+        for m in regexAll("static/(?:immutable/)?chunks/[\\w~.-]+\\.js", in: text) {
             let p = "/_next/" + m
             if seen.insert(p).inserted { out.append(p) }
         }
@@ -536,13 +826,14 @@ final class ClaudeClient {
             if signedOut(status: status) { completion(nil); return }
             guard status == 200 else { completion(""); return }
             let paths = Array(chunkPaths(pageText).prefix(96))
+            if paths.isEmpty { logLine("Muse discover: no chunk paths in shell (\(pageText.count)B)") }
             discoverInChunks(paths: paths, index: 0, accumulated: "", completion: completion)
         }
     }
 
     private func discoverInChunks(paths: [String], index: Int, accumulated: String, completion: @escaping (String?) -> Void) {
         if accumulated.count > 8 * 1024 * 1024 { completion(""); return }
-        if index >= paths.count { completion(""); return }
+        if index >= paths.count { logLine("Muse discover: settings module not found in \(paths.count) chunks"); completion(""); return }
         let batch = Array(paths[index..<min(index + 8, paths.count)])
         fetchChunks(batch) { [self] texts in
             let text = accumulated + "\n" + texts.joined(separator: "\n")
@@ -557,11 +848,18 @@ final class ClaudeClient {
     }
 
     private func findActionID(paths: [String], index: Int, completion: @escaping (String?) -> Void) {
-        if index >= paths.count { completion(""); return }
+        if index >= paths.count { logLine("Muse discover: action id not found in settings chunks"); completion(""); return }
         let batch = Array(paths[index..<min(index + 8, paths.count)])
         fetchChunks(batch) { [self] texts in
             for body in texts {
                 if let id = regexFirst("\"([0-9a-f]{40,})\",[^\"]{0,200}\"fetchSubscriptionAction\"", in: body)?[1] {
+                    completion(id); return
+                }
+                // Turbopack emit (2026-11-25): createServerReference("id",
+                // callServer, void 0, findSourceMapURL, "name") - the strict
+                // pattern above cannot span it, so fall back to a loose one
+                // (probe-verified against the live settings chunk).
+                if let id = regexFirst("\"([0-9a-f]{40,})\"[^;]{0,200}?fetchSubscriptionAction", in: body)?[1] {
                     completion(id); return
                 }
             }
@@ -586,10 +884,36 @@ final class ClaudeClient {
     }
 
     private func isStale(status: Int, body: String) -> Bool {
-        status == 404 && body.lowercased().contains("server action not found")
+        if status == 404 && body.lowercased().contains("server action not found") { return true }
+        // Since the 2026-11-25 redeploy a stale id answers 409 with
+        // "Server Action unavailable." (x-nextjs-action-not-found)
+        // instead of the old 404 - same remedy: drop it, rediscover.
+        if status == 409 && body.contains("Server Action unavailable") { return true }
+        return false
     }
 
     func fetchUsage(completion: @escaping (ClaudeOutcome) -> Void) {
+        fetchUsageOnce { [self] outcome in
+            guard let healer, Self.healable(outcome) else { completion(outcome); return }
+            healer { ok in
+                if ok { self.fetchUsageOnce(completion: completion) } else { completion(outcome) }
+            }
+        }
+    }
+
+    /// Outcomes that mean "the session itself is dead" — the ones a
+    /// fresh cookie can plausibly fix. (2026-11-11's rotation
+    /// surfaced as HTTP 409 on the POST while discovery still
+    /// worked, so 409 counts alongside the classic 401/403.)
+    private static func healable(_ outcome: ClaudeOutcome) -> Bool {
+        switch outcome {
+        case .signedOut: return true
+        case .failed(let m): return m == "HTTP 409" || m == "HTTP 401" || m == "HTTP 403"
+        default: return false
+        }
+    }
+
+    private func fetchUsageOnce(completion: @escaping (ClaudeOutcome) -> Void) {
         guard !cookie.isEmpty else { completion(.noCookie); return }
         let stored = UserDefaults.standard.string(forKey: kActionKey)
         if let id = stored, !id.isEmpty {
@@ -632,6 +956,23 @@ final class ClaudeClient {
         return regexFirst("\\(([^()]+ tokens left)\\)", in: label)?[1]
     }
 
+    /// The token quantity in the server's own top-up label, e.g.
+    /// "(1B tokens left)", "(1,000,000,000 tokens left)", or a zh
+    /// label using 亿/万. Nil when the label carries no token figure.
+    private func labelTokens(_ label: String?) -> Double? {
+        guard let label = label,
+              let caps = regexFirst("([0-9][0-9,.]*)\\s*(B|M|K|亿|万)?\\s*tokens", in: label),
+              let num = Double(caps[1].replacingOccurrences(of: ",", with: "")) else { return nil }
+        switch caps[2] {
+        case "B": return num * 1e9
+        case "亿": return num * 1e8
+        case "M": return num * 1e6
+        case "万": return num * 1e4
+        case "K": return num * 1e3
+        default: return num
+        }
+    }
+
     private func parse(_ body: String) -> ClaudeUsage? {
         for line in body.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let jsonText = regexFirst("^[0-9a-f]+:(\\{.*\\})\\s*$", in: String(line))?[1],
@@ -647,10 +988,15 @@ final class ClaudeClient {
             if let bal = numVal(sub["topupBalance"]), let tot = numVal(sub["topupTotal"]), tot > 0 {
                 let value = tokensLeft(sub["topupRowValueLabel"] as? String)
                     ?? (sub["topupRowValueLabel"] as? String)
-                    ?? String(format: "$%.2f left", bal / 1e6)
+                    ?? (fmtTokens(Int(bal * 25)) + " tokens left")
                 u.topupText = "\(sub["topupRowLabel"] as? String ?? L("额外额度"))：\(value)"
                 u.topupUsedPct = (1 - bal / tot) * 100
-                if tot >= 1_000_000 { u.topupLeftTokens = bal }
+                // topupBalance/topupTotal are Muse's internal counters,
+                // NOT tokens: the server's own label counts 25 tokens
+                // per counter unit (documented example: 1B tokens left
+                // reads 40,000,000; both local accounts match exactly).
+                // Prefer the label's own number, else apply the 25x.
+                u.topupLeftTokens = labelTokens(sub["topupRowValueLabel"] as? String) ?? bal * 25
             }
             var topupExp: Date? = nil
             var anyExp: Date? = nil
@@ -782,40 +1128,66 @@ final class CodexClient {
 // MARK: - Cookie window
 
 final class CookieWindowController: NSWindowController {
-    private let tv1 = NSTextView()
-    private let tv2 = NSTextView()
-    private let nf1 = NSTextField()
-    private let nf2 = NSTextField()
-    private let seg1 = NSSegmentedControl(labels: [L("应用"), L("网页")], trackingMode: .selectOne, target: nil, action: nil)
-    private let seg2 = NSSegmentedControl(labels: [L("应用"), L("网页")], trackingMode: .selectOne, target: nil, action: nil)
-    var onSave: ((String, String, String, String) -> Void)?
+    /// One account's settings controls (dev43: cards are built in
+    /// a loop over the roster instead of two hard-coded sets).
+    private final class AccountControls {
+        let index: Int
+        let id: String
+        let nameField = NSTextField()
+        let seg = NSSegmentedControl(labels: [L("应用"), L("网页")], trackingMode: .selectOne, target: nil, action: nil)
+        let tv = NSTextView()
+        let modePop = NSPopUpButton()
+        let profPop = NSPopUpButton()
+        let refreshBtn = NSButton()
+        let status = NSTextField(labelWithString: "")
+        let deleteBtn = NSButton()
+        init(index: Int, id: String) { self.index = index; self.id = id }
+    }
+    private var accountControls: [AccountControls] = []
+    private let chromeProfiles = ChromeImport.profiles()
+    var onSave: (([(cookie: String, name: String)]) -> Void)?
+    var onOpenWebWindow: ((Int) -> Void)?
+    var onAddAccount: (() -> Void)?
+    var onDeleteAccount: ((Int) -> Void)?
+    var onReopenSettings: (() -> Void)?
     var onLanguage: ((String) -> Void)?
+    var onChromeRefresh: ((Int, String, @escaping (String) -> Void) -> Void)?
     private let langPop = NSPopUpButton()
     private let thresholdField = NSTextField()
     private let autostartSwitch = NSSwitch()
     private let compactSwitch = NSSwitch()
+    private let barPrioritySwitch = NSSwitch()
+    private let extBrightSwitch = NSSwitch()
     var onPrefsChanged: (() -> Void)?
 
     convenience init() {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
-                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.title = L("Muse 账号设置")
         window.backgroundColor = .underPageBackgroundColor
         self.init(window: window)
         window.center()
 
-        let hint = NSTextField(wrappingLabelWithString: L("Cookie 从浏览器开发者工具里复制，只存本机。账号 2 的 Cookie 要在登录着账号 2 的浏览器里复制。"))
+        let hint = NSTextField(wrappingLabelWithString: L("Cookie 三种来源：手动粘贴（从浏览器开发者工具复制）、自动（Chrome）（读取已登录账号，会话刷新后自动跟上）、网页窗登录（在额度环的网页窗里登录一次，自动同步）。只存本机。"))
         hint.font = NSFont.systemFont(ofSize: 11.5)
         hint.textColor = .secondaryLabelColor
 
-        let stack = NSStackView(views: [
-            section(header: L("通用"), card: generalCard()),
-            hint,
-            section(header: L("账号 1"), card: accountCard(nameField: nf1, seg: seg1, tv: tv1,
-                        nameKey: "qm_claude_name1", surfaceKey: "qm_claude_surface1", defaultSurface: "app")),
-            section(header: L("账号 2"), card: accountCard(nameField: nf2, seg: seg2, tv: tv2,
-                        nameKey: "qm_claude_name2", surfaceKey: "qm_claude_surface2", defaultSurface: "web")),
-        ])
+        // dev43: one card per roster account, built in a loop.
+        let accounts = claudeAccounts()
+        let primaryIdx = min(max(UserDefaults.standard.integer(forKey: "qm_claude_primary"), 0), max(0, accounts.count - 1))
+        var stackViews: [NSView] = [section(header: L("通用"), card: generalCard()), hint]
+        for (i, a) in accounts.enumerated() {
+            let ctl = AccountControls(index: i, id: a.id)
+            accountControls.append(ctl)
+            stackViews.append(section(header: L("账号 %d", i + 1),
+                                      card: accountCard(ctl: ctl, isPrimary: i == primaryIdx, canDelete: accounts.count > 1)))
+        }
+        let addBtn = NSButton(title: L("＋ 添加账号"), target: self, action: #selector(addAccountClicked))
+        addBtn.bezelStyle = .rounded
+        let addRow = NSStackView(views: [addBtn])
+        addRow.orientation = .horizontal
+        stackViews.append(addRow)
+        let stack = NSStackView(views: stackViews)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 18
@@ -835,15 +1207,33 @@ final class CookieWindowController: NSWindowController {
         btnRow.translatesAutoresizingMaskIntoConstraints = false
 
         guard let content = window.contentView else { return }
-        content.addSubview(stack)
+        // dev44: the stack lives in a scroll view. (dev45: the
+        // stack must NOT be pinned to the clip view's bottom — that
+        // made the document height a required window height and
+        // locked vertical resizing; its height comes from its own
+        // arranged subviews, the clip view scrolls the overflow.)
+        // With several
+        // account cards (dev43) it outgrows the screen, and the old
+        // fixed-fit window left the lower cards and the buttons
+        // below unreachable — no scrolling, no resizing.
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = stack
+        content.addSubview(scroll)
         content.addSubview(btnRow)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: btnRow.topAnchor, constant: -16),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor, constant: 18),
             btnRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
             btnRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            btnRow.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 16),
             btnRow.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18),
             hint.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
@@ -852,7 +1242,9 @@ final class CookieWindowController: NSWindowController {
         }
         content.layoutSubtreeIfNeeded()
         let fitHeight = stack.fittingSize.height + 16 + 30 + 36
-        window.setContentSize(NSSize(width: 460, height: fitHeight))
+        let maxHeight = (NSScreen.main?.visibleFrame.height ?? 900) - 40
+        window.setContentSize(NSSize(width: 460, height: min(max(fitHeight, 320), maxHeight)))
+        window.minSize = NSSize(width: 460, height: 320)
     }
 
     /// A System-Settings-style section: small bold header above the card.
@@ -865,6 +1257,23 @@ final class CookieWindowController: NSWindowController {
         s.spacing = 7
         card.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
         return s
+    }
+
+    /// Rounded card/well whose layer colors follow the appearance.
+    /// Freezing a semantic color into a layer's cgColor keeps the
+    /// light-mode value forever — the settings cards stayed white in
+    /// dark mode while their labels turned white and vanished.
+    private final class ThemedCard: NSView {
+        var fillColor: NSColor = .textBackgroundColor
+        var corner: CGFloat = 10
+        override var wantsUpdateLayer: Bool { true }
+        override func updateLayer() {
+            guard let layer = layer else { return }
+            layer.cornerRadius = corner
+            layer.backgroundColor = fillColor.cgColor
+            layer.borderWidth = 0.5
+            layer.borderColor = NSColor.separatorColor.cgColor
+        }
     }
 
     private func hairline() -> NSBox {
@@ -890,16 +1299,46 @@ final class CookieWindowController: NSWindowController {
     /// One account as a rounded card: label-left / control-right rows with
     /// hairline dividers, and the Cookie text in an inset well — the shape
     /// of a System Settings pane.
-    private func accountCard(nameField: NSTextField, seg: NSSegmentedControl,
-                             tv: NSTextView, nameKey: String, surfaceKey: String,
-                             defaultSurface: String) -> NSView {
+    private func accountCard(ctl: AccountControls, isPrimary: Bool, canDelete: Bool) -> NSView {
+        let nameField = ctl.nameField, seg = ctl.seg, tv = ctl.tv
+        let modePop = ctl.modePop, profPop = ctl.profPop, refreshBtn = ctl.refreshBtn, status = ctl.status
         nameField.placeholderString = L("可留空")
-        nameField.stringValue = UserDefaults.standard.string(forKey: nameKey) ?? ""
+        nameField.stringValue = UserDefaults.standard.string(forKey: "qm_claude_name_" + ctl.id) ?? ""
         nameField.widthAnchor.constraint(equalToConstant: 230).isActive = true
         let nameRow = row(label: L("名称"), control: nameField)
 
-        seg.selectedSegment = (UserDefaults.standard.string(forKey: surfaceKey) ?? defaultSurface) == "web" ? 1 : 0
+        // Only the primary account may open in the Muse app (it
+        // holds exactly one sign-in); for other accounts the app
+        // segment is disabled and an inherited "app" value displays
+        // as web, matching the effective behaviour.
+        let storedSurface = UserDefaults.standard.string(forKey: "qm_claude_surface_" + ctl.id) ?? (ctl.id == "a1" ? "app" : "web")
+        seg.selectedSegment = (storedSurface == "app" && isPrimary) ? 0 : 1
+        if !isPrimary { seg.setEnabled(false, forSegment: 0) }
         let openRow = row(label: L("打开方式"), control: seg)
+
+        // Cookie source: manual paste, automatic import from the
+        // Chrome profile this account is bound to, or the account's
+        // own web window (dev43).
+        modePop.addItems(withTitles: [L("手动粘贴"), L("自动（Chrome）"), L("网页窗登录")])
+        let mode = claudeCookieMode(ctl.index)
+        modePop.selectItem(at: mode == "auto" ? 1 : (mode == "web" ? 2 : 0))
+        modePop.target = self
+        modePop.action = #selector(cookieModeChanged(_:))
+        profPop.addItems(withTitles: chromeProfiles.map { $0.name })
+        if let saved = claudeChromeProfile(ctl.index),
+           let idx = chromeProfiles.firstIndex(where: { $0.dir == saved }) {
+            profPop.selectItem(at: idx)
+        }
+        refreshBtn.bezelStyle = .rounded
+        refreshBtn.target = self
+        refreshBtn.action = #selector(refreshChromeClicked(_:))
+        let srcControls = NSStackView(views: [modePop, profPop, refreshBtn])
+        srcControls.orientation = .horizontal
+        srcControls.spacing = 6
+        let sourceRow = row(label: L("Cookie 来源"), control: srcControls)
+        status.font = NSFont.systemFont(ofSize: 11)
+        status.textColor = .tertiaryLabelColor
+        applyCookieMode(ctl)
 
         let cookieLabel = NSTextField(labelWithString: "Cookie")
         cookieLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
@@ -923,12 +1362,10 @@ final class CookieWindowController: NSWindowController {
         tv.textContainerInset = NSSize(width: 5, height: 5)
         tv.drawsBackground = false
         scroll.documentView = tv
-        let well = NSView()
+        let well = ThemedCard()
+        well.fillColor = .controlBackgroundColor
+        well.corner = 8
         well.wantsLayer = true
-        well.layer?.cornerRadius = 8
-        well.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-        well.layer?.borderWidth = 0.5
-        well.layer?.borderColor = NSColor.separatorColor.cgColor
         scroll.translatesAutoresizingMaskIntoConstraints = false
         well.addSubview(scroll)
         NSLayoutConstraint.activate([
@@ -939,24 +1376,39 @@ final class CookieWindowController: NSWindowController {
             well.heightAnchor.constraint(equalToConstant: 62),
         ])
 
-        let inner = NSStackView(views: [nameRow, hairline(), openRow, hairline(), cookieRow, well])
+        var innerViews: [NSView] = [nameRow, hairline(), openRow, hairline(), sourceRow, status, hairline(), cookieRow, well]
+        var fullWidth: [NSView] = [nameRow, openRow, sourceRow, status, cookieRow, well]
+        if canDelete {
+            ctl.deleteBtn.title = L("删除账号")
+            ctl.deleteBtn.bezelStyle = .rounded
+            ctl.deleteBtn.font = NSFont.systemFont(ofSize: 12)
+            ctl.deleteBtn.contentTintColor = .systemRed
+            ctl.deleteBtn.tag = ctl.index
+            ctl.deleteBtn.target = self
+            ctl.deleteBtn.action = #selector(deleteAccountClicked(_:))
+            let delGap = NSView()
+            delGap.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            delGap.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let delRow = NSStackView(views: [delGap, ctl.deleteBtn])
+            delRow.orientation = .horizontal
+            delRow.spacing = 8
+            innerViews.append(delRow)
+            fullWidth.append(delRow)
+        }
+        let inner = NSStackView(views: innerViews)
         inner.orientation = .vertical
         inner.alignment = .leading
         inner.spacing = 10
         inner.translatesAutoresizingMaskIntoConstraints = false
-        for v in [nameRow, openRow, cookieRow, well] {
+        for v in fullWidth {
             v.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
         }
         for v in inner.arrangedSubviews where v is NSBox {
             v.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
         }
 
-        let card = NSView()
+        let card = ThemedCard()
         card.wantsLayer = true
-        card.layer?.cornerRadius = 10
-        card.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
-        card.layer?.borderWidth = 0.5
-        card.layer?.borderColor = NSColor.separatorColor.cgColor
         card.addSubview(inner)
         NSLayoutConstraint.activate([
             inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
@@ -994,14 +1446,27 @@ final class CookieWindowController: NSWindowController {
         compactSwitch.state = UserDefaults.standard.bool(forKey: "qm_compact") ? .on : .off
         compactSwitch.target = self
         compactSwitch.action = #selector(compactChanged)
-        let cpRow = row(label: L("紧凑模式"), control: compactSwitch)
+        let cpRow = row(label: L("极简模式"), control: compactSwitch)
+
+        barPrioritySwitch.state = UserDefaults.standard.bool(forKey: "qm_bar_self_priority") ? .on : .off
+        barPrioritySwitch.target = self
+        barPrioritySwitch.action = #selector(barPriorityChanged)
+        let bpRow = row(label: L("优先保留额度环"), control: barPrioritySwitch)
+
+        extBrightSwitch.state = UserDefaults.standard.bool(forKey: "qm_ext_bright_follow") ? .on : .off
+        extBrightSwitch.target = self
+        extBrightSwitch.action = #selector(extBrightChanged)
+        let ebRow = row(label: L("外接屏亮度跟随内建屏"), control: extBrightSwitch)
+        let ebHint = NSTextField(wrappingLabelWithString: L("以当前两屏亮度为锚点跟随（之后拖动外接屏亮度即可重新定锚）；短暂的亮度变化会被忽略；合盖时自动停用。"))
+        ebHint.font = NSFont.systemFont(ofSize: 11.5)
+        ebHint.textColor = .secondaryLabelColor
 
         let updBtn = NSButton(title: L("检查更新…"), target: self, action: #selector(checkUpdates))
         updBtn.bezelStyle = .rounded
         let updRow = row(label: L("更新"), control: updBtn)
 
-        let rows = [langRow, thrRow, asRow, cpRow, updRow]
-        let inner = NSStackView(views: [langRow, hairline(), thrRow, hairline(), asRow, hairline(), cpRow, hairline(), updRow])
+        let rows = [langRow, thrRow, asRow, cpRow, bpRow, ebRow, ebHint, updRow]
+        let inner = NSStackView(views: [langRow, hairline(), thrRow, hairline(), asRow, hairline(), cpRow, hairline(), bpRow, hairline(), ebRow, ebHint, hairline(), updRow])
         inner.orientation = .vertical
         inner.alignment = .leading
         inner.spacing = 10
@@ -1010,12 +1475,8 @@ final class CookieWindowController: NSWindowController {
         for v in inner.arrangedSubviews where v is NSBox {
             v.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
         }
-        let card = NSView()
+        let card = ThemedCard()
         card.wantsLayer = true
-        card.layer?.cornerRadius = 10
-        card.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
-        card.layer?.borderWidth = 0.5
-        card.layer?.borderColor = NSColor.separatorColor.cgColor
         card.addSubview(inner)
         NSLayoutConstraint.activate([
             inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
@@ -1042,6 +1503,18 @@ final class CookieWindowController: NSWindowController {
         onPrefsChanged?()
     }
 
+    @objc private func barPriorityChanged() {
+        UserDefaults.standard.set(barPrioritySwitch.state == .on, forKey: "qm_bar_self_priority")
+        onPrefsChanged?()
+    }
+
+    @objc private func extBrightChanged() {
+        let on = extBrightSwitch.state == .on
+        UserDefaults.standard.set(on, forKey: "qm_ext_bright_follow")
+        if on { UserDefaults.standard.set(true, forKey: "qm_ext_bright_recapture") }
+        onPrefsChanged?()
+    }
+
     @objc private func checkUpdates() {
         NSWorkspace.shared.open(URL(string: "https://github.com/cxiang519-gif/QuotaMeter/releases")!)
     }
@@ -1052,16 +1525,81 @@ final class CookieWindowController: NSWindowController {
         if codes.indices.contains(i) { onLanguage?(codes[i]) }
     }
 
+    /// Reflect one slot's source choice onto its controls: in
+    /// automatic mode the profile picker and refresh button wake up
+    /// and the paste well locks (its content would be overwritten
+    /// by imports anyway).
+    private func applyCookieMode(_ ctl: AccountControls) {
+        // 0 manual paste, 1 automatic from Chrome, 2 web window.
+        let mode = ctl.modePop.indexOfSelectedItem
+        ctl.profPop.isEnabled = mode == 1 && !chromeProfiles.isEmpty
+        ctl.refreshBtn.isEnabled = mode != 0
+        ctl.refreshBtn.title = mode == 2 ? L("打开网页窗") : L("立即刷新")
+        ctl.tv.isEditable = mode == 0
+        if mode == 2 {
+            ctl.status.stringValue = L("在网页窗里登录后，取数自动同步该会话")
+        } else if ctl.status.stringValue == L("在网页窗里登录后，取数自动同步该会话") {
+            ctl.status.stringValue = ""
+        }
+    }
+
+    @objc private func cookieModeChanged(_ sender: NSPopUpButton) {
+        guard let ctl = accountControls.first(where: { $0.modePop === sender }) else { return }
+        applyCookieMode(ctl)
+    }
+
+    @objc private func refreshChromeClicked(_ sender: NSButton) {
+        guard let ctl = accountControls.first(where: { $0.refreshBtn === sender }) else { return }
+        // In web mode the same button opens the account's window.
+        if ctl.modePop.indexOfSelectedItem == 2 {
+            onOpenWebWindow?(ctl.index)
+            return
+        }
+        let idx = ctl.profPop.indexOfSelectedItem
+        guard chromeProfiles.indices.contains(idx) else {
+            ctl.status.stringValue = L("未找到 Chrome 配置")
+            return
+        }
+        sender.isEnabled = false
+        ctl.status.stringValue = L("正在从 Chrome 读取…")
+        onChromeRefresh?(ctl.index, chromeProfiles[idx].dir) { msg in
+            ctl.status.stringValue = msg
+            sender.isEnabled = true
+        }
+    }
+
+    /// Roster edits apply immediately on the app side; the window
+    /// then reopens so its cards match the new roster. (Unsaved
+    /// edits in other cards are lost — roster changes are rare,
+    /// deliberate actions.)
+    @objc private func addAccountClicked() {
+        onAddAccount?()
+        window?.close()
+        onReopenSettings?()
+    }
+
+    @objc private func deleteAccountClicked(_ sender: NSButton) {
+        onDeleteAccount?(sender.tag)
+        window?.close()
+        onReopenSettings?()
+    }
+
     @objc private func saveClicked() {
         if let v = Int(thresholdField.stringValue.trimmingCharacters(in: .whitespaces)) {
             UserDefaults.standard.set(min(max(v, 1), 50), forKey: "qm_low_threshold")
         }
-        UserDefaults.standard.set(seg1.selectedSegment == 1 ? "web" : "app", forKey: "qm_claude_surface1")
-        UserDefaults.standard.set(seg2.selectedSegment == 1 ? "web" : "app", forKey: "qm_claude_surface2")
-        onSave?(tv1.string.trimmingCharacters(in: .whitespacesAndNewlines),
-                tv2.string.trimmingCharacters(in: .whitespacesAndNewlines),
-                nf1.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-                nf2.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        for ctl in accountControls {
+            UserDefaults.standard.set(ctl.seg.selectedSegment == 1 ? "web" : "app", forKey: "qm_claude_surface_" + ctl.id)
+            let mode = ["manual", "auto", "web"][min(max(ctl.modePop.indexOfSelectedItem, 0), 2)]
+            UserDefaults.standard.set(mode, forKey: "qm_cookie_mode_" + ctl.id)
+            if chromeProfiles.indices.contains(ctl.profPop.indexOfSelectedItem) {
+                UserDefaults.standard.set(chromeProfiles[ctl.profPop.indexOfSelectedItem].dir, forKey: "qm_chrome_profile_" + ctl.id)
+            }
+        }
+        onSave?(accountControls.map {
+            (cookie: $0.tv.string.trimmingCharacters(in: .whitespacesAndNewlines),
+             name: $0.nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        })
         window?.close()
     }
 
@@ -1070,40 +1608,516 @@ final class CookieWindowController: NSWindowController {
 
 // MARK: - Muse web window
 
+/// WKWebView with two extra context-menu items on conversation
+/// pages. Neither the Muse app nor the page itself offers a
+/// share / copy-link entry anywhere (user checked, 2026-11-10),
+/// so the page URL is the only handle on a conversation — these
+/// items save it straight into the account's quick-jump list, or
+/// onto the clipboard for the editor.
+final class MuseWebView: WKWebView {
+    var onAddCurrentPage: ((URL, String) -> Void)?
+
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        guard let url = self.url, url.path.count > 1,
+              url.host == "muse.ai" || url.host?.hasSuffix(".muse.ai") == true else { return }
+        menu.addItem(.separator())
+        let add = NSMenuItem(title: L("把当前对话加入快捷对话"), action: #selector(addCurrentPage), keyEquivalent: "")
+        add.target = self
+        menu.addItem(add)
+        let copy = NSMenuItem(title: L("复制本页链接"), action: #selector(copyPageLink), keyEquivalent: "")
+        copy.target = self
+        menu.addItem(copy)
+    }
+
+    @objc private func addCurrentPage() {
+        guard let url = self.url else { return }
+        onAddCurrentPage?(url, title ?? "")
+    }
+
+    @objc private func copyPageLink() {
+        guard let url = self.url else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.absoluteString, forType: .string)
+    }
+}
+
 /// Opens muse.ai as one specific account: the account's own cookies (the
 /// same ones pasted for monitoring) are injected into a per-account
 /// persistent web store, so the page always lands on exactly the chosen
 /// account — no browser profile has to be logged in correctly first.
-final class ClaudeWebWindowController: NSWindowController {
-    private let webView: WKWebView
+final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
+    private let webView: MuseWebView
     let cookieStamp: String
+    let slot: Int
+    /// Set by the app delegate: a right-click "add to shortcuts"
+    /// from this window lands in this account's quick-jump list.
+    var onAddToShortcuts: ((Int, String, URL) -> Void)?
+    /// Set by the app delegate: when this window closes, the
+    /// delegate drops the controller so the web view and its
+    /// WebContent process are released with it (dev51; the user
+    /// chose freeing memory over instant reopen). Reopening
+    /// rebuilds the window from the account's stored cookie and
+    /// pays the full page boot again — that is the trade.
+    var onClosed: ((ClaudeWebWindowController) -> Void)?
+    private var closeObserver: NSObjectProtocol?
+    /// False until the initial post-cookie load has been issued; a
+    /// jump requested before that is queued and becomes the initial
+    /// load instead of the home page.
+    private var initialLoadDone = false
+    private var queuedJump: URL?
 
-    init(cookies: [HTTPCookie], stamp: String, slot: Int) {
+    init(cookies: [HTTPCookie], stamp: String, slot: Int, storeID: String) {
         cookieStamp = stamp
-        let key = "qm_webstore_\(slot + 1)"
-        let idString = UserDefaults.standard.string(forKey: key) ?? UUID().uuidString
-        UserDefaults.standard.set(idString, forKey: key)
+        self.slot = slot
+        // dev43: the store UUID is owned by the account roster
+        // (qm_accounts_v3); a1/a2 inherited the legacy
+        // qm_webstore_1/2 values at migration, so existing window
+        // sign-ins survive untouched.
+        let idString = storeID
         let config = WKWebViewConfiguration()
         if let uuid = UUID(uuidString: idString) {
             config.websiteDataStore = WKWebsiteDataStore(forIdentifier: uuid)
         }
-        webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1080, height: 760), configuration: config)
-        webView.customUserAgent = kUA
+        webView = MuseWebView(frame: NSRect(x: 0, y: 0, width: 1080, height: 760), configuration: config)
+        webView.customUserAgent = kSafariUA // dev40 (was kUA): spaces need the Safari-served bootstrap
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 760),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
         window.contentView = webView
         super.init(window: window)
+        webView.uiDelegate = self
+        webView.navigationDelegate = self
+        webView.onAddCurrentPage = { [weak self] url, title in
+            guard let self = self else { return }
+            self.onAddToShortcuts?(self.slot, title, url)
+        }
         window.center()
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            if let o = self.closeObserver { NotificationCenter.default.removeObserver(o); self.closeObserver = nil }
+            self.onClosed?(self)
+        }
         let store = config.websiteDataStore.httpCookieStore
+        let parsedNames = cookies.map { $0.name }
         let group = DispatchGroup()
         for c in cookies { group.enter(); store.setCookie(c) { group.leave() } }
         group.notify(queue: .main) { [weak self] in
-            self?.webView.load(URLRequest(url: URL(string: "https://muse.ai/")!))
+            guard let self = self else { return }
+            // dev50 probe (names only, never values): what the seed
+            // parsed vs what the window store actually kept — a name
+            // lost between the two lists, or a duplicate collapsing,
+            // explains a window that opens signed out while the API
+            // fetch with the same header works.
+            store.getAllCookies { stored in
+                let storeNames = stored.filter { $0.domain.hasSuffix("muse.ai") }.map { $0.name }
+                logLine("Muse webview slot \(self.slot + 1) seed probe: parsed=[\(parsedNames.joined(separator: ","))] store=[\(storeNames.joined(separator: ","))]")
+                self.initialLoadDone = true
+                let target = self.queuedJump ?? URL(string: "https://muse.ai/")!
+                self.queuedJump = nil
+                self.webView.load(URLRequest(url: target))
+            }
+        }
+    }
+
+    deinit {
+        if let o = closeObserver { NotificationCenter.default.removeObserver(o) }
+    }
+
+    /// Jump straight to one conversation in this account's session.
+    /// A first load can bounce through the sign-in flow and lose the
+    /// target, so if the web view is not on the conversation after a
+    /// few seconds the load is issued once more — the web-window
+    /// counterpart of the app deep-link re-delivery.
+    func navigate(to url: URL) {
+        if !initialLoadDone { queuedJump = url; return }
+        webView.load(URLRequest(url: url))
+        let marker = url.lastPathComponent
+        guard marker.count > 1 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self = self else { return }
+            if self.webView.url?.absoluteString.contains(marker) != true {
+                self.webView.load(URLRequest(url: url))
+            }
+        }
+    }
+
+    /// Brief title-bar confirmation (the add-to-shortcuts click
+    /// otherwise changes nothing visible in this window).
+    func flashTitle(_ text: String) {
+        guard let w = window else { return }
+        let old = w.title
+        w.title = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            if self?.window?.title == text { self?.window?.title = old }
         }
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    /// WebKit leaves file picking to the host app: without this
+    /// callback the page's attach ("+") button silently does
+    /// nothing — no panel, no error (reported 2026-11-09).
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        if let win = window {
+            panel.beginSheetModal(for: win) { resp in
+                completionHandler(resp == .OK ? panel.urls : nil)
+            }
+        } else {
+            completionHandler(panel.runModal() == .OK ? panel.urls : nil)
+        }
+    }
+
+    /// Links inside conversations that ask for a new window
+    /// (target=_blank / window.open) go nowhere without this:
+    /// WebKit drops the request when the delegate vends no web
+    /// view, so chat answers' links looked dead (reported
+    /// 2026-11-11). Route by host — muse.ai links load in this
+    /// window (the account's session lives here; the default
+    /// browser may be signed in to the other account), everything
+    /// else goes to the default browser so the conversation the
+    /// user is reading stays put.
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard let url = navigationAction.request.url else { return nil }
+        if navigationAction.shouldPerformDownload {
+            // A download link that asks for a new window lands here,
+            // not in the navigation policy below; start the download
+            // on this web view so the download delegate owns the file.
+            webView.startDownload(using: navigationAction.request) { [weak self] download in
+                guard let self = self else { return }
+                download.delegate = self
+            }
+            return nil
+        }
+        if url.scheme == "about" || Self.authHosts.contains(url.host ?? "") {
+            // Connector OAuth (dev46): the sign-in popup starts as
+            // about:blank, then navigates to the identity provider.
+            // Sending it to macOS (the old fall-through for every
+            // non-muse.ai URL) produced the "no application set to
+            // open about:blank" dialog, and a real provider URL in
+            // the default browser could never complete the flow:
+            // that browser is not signed into this account and has
+            // no opener window to report back to. Known identity
+            // hosts and blank placeholders therefore get a real
+            // child window on the SAME configuration, which carries
+            // this account's own data store.
+            return makeAuthPopup(configuration: configuration)
+        }
+        if url.host == "muse.ai" || url.host?.hasSuffix(".muse.ai") == true {
+            webView.load(navigationAction.request)
+        } else {
+            logLine("Muse webview slot \(slot) external link -> browser: \(url.host ?? url.scheme ?? "?")")
+            NSWorkspace.shared.open(url)
+        }
+        return nil
+    }
+
+    /// Popup web views kept alive until they close (dev46).
+    private var authPopups: [AuthPopup] = []
+
+    /// One OAuth popup: its window and web view, retained
+    /// together (dev47). dev46 kept only the web view and let the
+    /// window's lifetime ride on AppKit defaults; when a popup
+    /// closed, the window could deallocate while its transform
+    /// animation still held references, and the app died in
+    /// _NSWindowTransformAnimation teardown (crash report
+    /// 2026-11-13 19:47, EXC_BAD_ACCESS, main thread).
+    private final class AuthPopup {
+        let window: NSWindow
+        let webView: WKWebView
+        var closeObserver: NSObjectProtocol?
+        init(window: NSWindow, webView: WKWebView) {
+            self.window = window
+            self.webView = webView
+        }
+        deinit {
+            if let o = closeObserver { NotificationCenter.default.removeObserver(o) }
+        }
+    }
+
+    /// Identity-provider hosts whose sign-in flows must stay
+    /// inside the account window instead of the default browser.
+    private static let authHosts: Set<String> = ["accounts.google.com", "login.microsoftonline.com",
+        "login.live.com", "appleid.apple.com", "github.com", "app.slack.com", "www.facebook.com"]
+
+    private func makeAuthPopup(configuration: WKWebViewConfiguration) -> WKWebView {
+        let popup = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 640), configuration: configuration)
+        popup.uiDelegate = self
+        popup.navigationDelegate = self
+        popup.customUserAgent = kSafariUA
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 640),
+                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.title = L("授权登录")
+        win.contentView = popup
+        let holder = AuthPopup(window: win, webView: popup)
+        holder.closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: win, queue: .main) { [weak self] _ in
+            // Drop the holder on the next runloop turn, after
+            // AppKit has finished the close animation that still
+            // references the window and its content.
+            DispatchQueue.main.async { self?.authPopups.removeAll { $0 === holder } }
+        }
+        authPopups.append(holder)
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        logLine("Muse webview slot \(slot) auth popup opened")
+        return popup
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        if let holder = authPopups.first(where: { $0.webView === webView }) {
+            holder.window.close()
+            logLine("Muse webview slot \(slot) auth popup closed by page")
+        }
+    }
+
+    /// Popup navigation probe (dev47): log only the host of each
+    /// navigation inside an auth popup, so a failed sign-in flow
+    /// shows where it went (Muse login? identity provider?)
+    /// without recording URLs, which carry OAuth state values.
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if authPopups.contains(where: { $0.webView === webView }) {
+            logLine("Muse webview slot \(slot) auth popup nav -> \(webView.url?.host ?? "?")")
+        }
+    }
+
+    // MARK: Downloads (dev39)
+
+    /// Downloads had no owner at all: this controller was only the
+    /// UI delegate, with no navigation or download delegate, so a
+    /// file response had nowhere to go and the click silently died
+    /// — the download-side sibling of the dev29 upload and dev38
+    /// new-window bugs (reported 2026-11-11). Standard WebKit
+    /// route (WKDownload, macOS 11.3+): turn download-intent
+    /// navigations and responses the web view cannot display — or
+    /// that the server marks as an attachment — into a WKDownload
+    /// and own it here. Runs only on a download click: no timers,
+    /// no polling, nothing resident.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download, preferences)
+        } else {
+            decisionHandler(.allow, preferences)
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if let http = navigationResponse.response as? HTTPURLResponse,
+           let disp = http.value(forHTTPHeaderField: "Content-Disposition"),
+           disp.lowercased().contains("attachment") {
+            decisionHandler(.download)
+        } else if navigationResponse.canShowMIMEType {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.download)
+        }
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    /// Destination per in-flight download, so the finish handler
+    /// can name the file it landed.
+    private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+
+    /// Save panel per download (dev72): dev39's silent straight-
+    /// to-Downloads route left no visible trace — clicks looked
+    /// dead and repeat clicks piled up " 2", " 3" copies (user
+    /// report 2026-11-21). The panel names the destination up
+    /// front (default ~/Downloads); cancel cancels the download,
+    /// and the panel itself handles overwrite confirmation.
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        let raw = suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = raw.isEmpty ? "download" : (raw as NSString).lastPathComponent
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = base
+        panel.canCreateDirectories = true
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        let key = ObjectIdentifier(download)
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            guard let self else { completionHandler(nil); return }
+            guard resp == .OK, let url = panel.url else {
+                logLine("Muse webview slot \(self.slot + 1) download cancelled at save panel")
+                completionHandler(nil)
+                return
+            }
+            self.downloadDestinations[key] = url
+            logLine("Muse webview slot \(self.slot + 1) download start: \(url.lastPathComponent)")
+            self.flashTitle(L("正在下载：%@", url.lastPathComponent))
+            completionHandler(url)
+        }
+        if let win = window ?? webView.window {
+            panel.beginSheetModal(for: win, completionHandler: finish)
+        } else {
+            finish(panel.runModal())
+        }
+    }
+
+    /// Download feedback in Notification Centre (dev72): the
+    /// 1.6 s title flash proved too easy to miss. Mirrors the
+    /// AppDelegate notify idiom; fires only on download events,
+    /// so the resident cost stays zero.
+    private func notifyDownload(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: "download-\(UUID().uuidString)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req) { err in
+            if let err = err { logLine("download notify failed: \(err.localizedDescription)") }
+        }
+        logLine("download notify: \(title) — \(body)")
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        let url = downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        let name = url?.lastPathComponent ?? "file"
+        logLine("Muse webview slot \(slot + 1) download finished: \(name)")
+        flashTitle(L("已下载：%@", name))
+        let folder = url?.deletingLastPathComponent().lastPathComponent ?? "Downloads"
+        notifyDownload(title: L("下载完成"), body: "\(name) → \(folder)")
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        let url = downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        logLine("Muse webview slot \(slot + 1) download failed: \(error.localizedDescription)")
+        flashTitle(L("下载失败"))
+        let name = url?.lastPathComponent ?? "file"
+        notifyDownload(title: L("下载失败"), body: "\(name): \(error.localizedDescription)")
+    }
+}
+
+// MARK: - Muse conversation shortcuts
+
+/// One saved Muse conversation in an account's quick-jump list.
+/// Stored per account under qm_claude_links_<id>, edited from the
+/// Muse panel only — deliberately a separate family from the
+/// Codex/GPT shortcuts (separate storage, editor and UI) so the
+/// two can never mix or affect each other (user call 2026-11-10).
+struct ClaudeLink: Codable {
+    var name: String
+    var url: String
+}
+
+final class ClaudeLinkEditorController: NSWindowController {
+    private let slot: Int
+    private let onSave: ([ClaudeLink]) -> Void
+    private var draft: [ClaudeLink]
+    private var nameFields: [NSTextField] = []
+    private var urlFields: [NSTextField] = []
+    private let stack = NSStackView()
+
+    init(slot: Int, accountName: String, links: [ClaudeLink], onSave: @escaping ([ClaudeLink]) -> Void) {
+        self.slot = slot
+        self.onSave = onSave
+        self.draft = links
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 440),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = L("管理快捷对话") + " · " + accountName
+        super.init(window: window)
+        window.center()
+        let hint = NSTextField(wrappingLabelWithString: L("给这个账号添加要快速跳转的对话，可加多条。在浏览器或网页窗里打开对话，复制地址栏的 muse.ai 链接粘进来；在面板里点条目，就按这个账号的打开方式直达（应用或网页窗）。"))
+        hint.frame = NSRect(x: 16, y: 376, width: 548, height: 56)
+        window.contentView?.addSubview(hint)
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 64, width: 548, height: 304))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        scroll.documentView = stack
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor, constant: 8),
+            stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor, constant: 8),
+            stack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor, constant: -16),
+        ])
+        window.contentView?.addSubview(scroll)
+        let addBtn = NSButton(title: L("＋ 添加一条"), target: self, action: #selector(addRow))
+        addBtn.bezelStyle = .rounded
+        addBtn.frame = NSRect(x: 16, y: 14, width: 110, height: 28)
+        window.contentView?.addSubview(addBtn)
+        let saveBtn = NSButton(title: L("保存"), target: self, action: #selector(saveClicked))
+        saveBtn.bezelStyle = .rounded; saveBtn.keyEquivalent = "\r"
+        saveBtn.frame = NSRect(x: 484, y: 14, width: 80, height: 28)
+        window.contentView?.addSubview(saveBtn)
+        let cancelBtn = NSButton(title: L("取消"), target: self, action: #selector(cancelClicked))
+        cancelBtn.bezelStyle = .rounded
+        cancelBtn.frame = NSRect(x: 396, y: 14, width: 80, height: 28)
+        window.contentView?.addSubview(cancelBtn)
+        rebuildRows()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func harvest() {
+        guard nameFields.count == draft.count, urlFields.count == draft.count else { return }
+        for i in draft.indices {
+            draft[i].name = nameFields[i].stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            draft[i].url = urlFields[i].stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private func rebuildRows() {
+        for v in stack.arrangedSubviews { stack.removeArrangedSubview(v); v.removeFromSuperview() }
+        nameFields = []
+        urlFields = []
+        for (i, link) in draft.enumerated() {
+            let nameF = NSTextField(string: link.name)
+            nameF.placeholderString = L("名称")
+            nameF.translatesAutoresizingMaskIntoConstraints = false
+            nameF.widthAnchor.constraint(equalToConstant: 110).isActive = true
+            let urlF = NSTextField(string: link.url)
+            urlF.placeholderString = L("粘贴 muse.ai 对话链接")
+            urlF.translatesAutoresizingMaskIntoConstraints = false
+            urlF.widthAnchor.constraint(equalToConstant: 330).isActive = true
+            let del = NSButton(title: L("删除"), target: self, action: #selector(deleteRow(_:)))
+            del.bezelStyle = .rounded
+            del.tag = i
+            let row = NSStackView(views: [nameF, urlF, del])
+            row.orientation = .horizontal
+            row.spacing = 6
+            row.alignment = .centerY
+            stack.addArrangedSubview(row)
+            nameFields.append(nameF)
+            urlFields.append(urlF)
+        }
+    }
+
+    @objc private func addRow() {
+        harvest()
+        draft.append(ClaudeLink(name: "", url: ""))
+        rebuildRows()
+    }
+
+    @objc private func deleteRow(_ sender: NSButton) {
+        harvest()
+        guard draft.indices.contains(sender.tag) else { return }
+        draft.remove(at: sender.tag)
+        rebuildRows()
+    }
+
+    @objc private func saveClicked() {
+        harvest()
+        let cleaned = draft.filter { !$0.url.isEmpty }.map { link -> ClaudeLink in
+            var l = link
+            if l.name.isEmpty { l.name = L("对话") }
+            return l
+        }
+        onSave(cleaned)
+        window?.close()
+    }
+
+    @objc private func cancelClicked() { window?.close() }
 }
 
 // MARK: - Ping thread picker
@@ -1163,8 +2177,49 @@ final class PingThreadPickerController: NSWindowController {
 
 // MARK: - App
 
+
+// MARK: - External display brightness follow (dev58)
+// Follow the built-in display's brightness (kept current by macOS
+// ambient-light auto-brightness) onto external displays through
+// DisplayServices -- the same channel the System Settings slider
+// uses. Probed 2026-11-18: VCP writes via m1ddc are ignored by the
+// PG27UQR's current pipeline, DisplayServices writes stick, HDR on
+// included. Values are the system's 0...1 scale on both sides.
+private enum DispBright {
+    typealias GetFn = @convention(c) (UInt32, UnsafeMutablePointer<Float>) -> Int32
+    typealias SetFn = @convention(c) (UInt32, Float) -> Int32
+    private static let getFn: GetFn? = {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY),
+              let sym = dlsym(h, "DisplayServicesGetBrightness") else { return nil }
+        return unsafeBitCast(sym, to: GetFn.self)
+    }()
+    private static let setFn: SetFn? = {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY),
+              let sym = dlsym(h, "DisplayServicesSetBrightness") else { return nil }
+        return unsafeBitCast(sym, to: SetFn.self)
+    }()
+    static func get(_ id: CGDirectDisplayID) -> Float? {
+        guard let f = getFn else { return nil }
+        var v: Float = 0
+        return f(id, &v) == 0 ? v : nil
+    }
+    @discardableResult
+    static func set(_ id: CGDirectDisplayID, _ v: Float) -> Bool {
+        guard let f = setFn else { return false }
+        return f(id, v) == 0
+    }
+    private static func onlineIDs() -> [CGDirectDisplayID] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 8)
+        var n: UInt32 = 0
+        CGGetOnlineDisplayList(8, &ids, &n)
+        return Array(ids.prefix(Int(n)))
+    }
+    static func builtinID() -> CGDirectDisplayID? { onlineIDs().first { CGDisplayIsBuiltin($0) != 0 } }
+    static func externalIDs() -> [CGDirectDisplayID] { onlineIDs().filter { CGDisplayIsBuiltin($0) == 0 } }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
-    private let claudeClients = [ClaudeClient(cookieKey: kCookieKey), ClaudeClient(cookieKey: kCookie2Key)]
+    private var claudeClients: [ClaudeClient] = []
     private let codexClient = CodexClient()
     private let stats = CodexStats()
 
@@ -1188,6 +2243,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private let sparkCPU = SparkView()
     private let sparkMem = SparkView()
     private let sparkEnergy = SparkView()
+    private let sparkNetDown = SparkView()
+    private let sparkNetUp = SparkView()
     private let stripMem = ShareStripView()
     private let stripCPU = ShareStripView()
     private let stripEnergy = ShareStripView()
@@ -1198,6 +2255,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private let sysCapMem = TipTextField.makeLabel("")
     private let sysCapCPU = TipTextField.makeLabel("")
     private let sysCapEnergy = TipTextField.makeLabel("")
+    private let netCapDown = TipTextField.makeLabel("")
+    private let netCapUp = TipTextField.makeLabel("")
+    private let netStats = TipTextField.makeLabel("")
+    private var sysNetW: [NSLayoutConstraint] = []
+    private var netPrev: (inB: UInt32, outB: UInt32, time: Date)?
+    private var netTotalIn: UInt64 = 0
+    private var netTotalOut: UInt64 = 0
+    private var netLinkLogged = false
+    private var netPeakDown: Double = 0
+    private var netPeakUp: Double = 0
+    private let gpuRing = RingGaugeView()
+    private let batRing = RingGaugeView()
+    private let gpuTitleL = TipTextField.makeLabel("")
+    private let gpuSubL = TipTextField.makeLabel("")
+    private let batTitleL = TipTextField.makeLabel("")
+    private let batSubL = TipTextField.makeLabel("")
+    private let powRing = RingGaugeView()
+    private var powTeleWarned = false
+    private let powTitleL = TipTextField.makeLabel("")
+    private let powSubL = TipTextField.makeLabel("")
     private lazy var sysDesignMaxW: Double = computeDesignMaxW()
     private var sysPanelWidth: CGFloat = {
         let v = UserDefaults.standard.double(forKey: "qm_sys_width")
@@ -1210,6 +2287,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var histCPU: [(Date, Double)] = []
     private var histMem: [(Date, Double)] = []
     private var histEnergy: [(Date, Double)] = []
+    private var histNetDown: [(Date, Double)] = []
+    private var histNetUp: [(Date, Double)] = []
     private var prevCPUTicks: (user: UInt64, sys: UInt64, idle: UInt64, nice: UInt64)?
     private let machFactor: Double = {
         var tb = mach_timebase_info_data_t()
@@ -1223,11 +2302,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var codexUsage: CodexUsage?
     private var codexStatus = L("尚未获取")
     private var codexCredits: [ResetCredit]?
-    private var claudeUsages: [ClaudeUsage?] = [nil, nil]
-    private var claudeStatuses = [L("尚未获取"), L("尚未获取")]
+    private var claudeUsages: [ClaudeUsage?] = []
+    private var claudeStatuses: [String] = []
+    /// (Re)build the per-account API clients and state arrays from
+    /// the roster (dev43). Called at launch and whenever Settings
+    /// adds or removes an account. Usage state resets on a roster
+    /// change; the next fetch repopulates every account.
+    private func rebuildClaudeClients() {
+        let accounts = claudeAccounts()
+        claudeClients = accounts.enumerated().map { i, a in
+            let c = ClaudeClient(cookieKey: claudeCookieKey(a.id))
+            c.slot = i
+            c.healer = { [weak self] done in self?.healClaudeCookie(slot: i, done: done) }
+            return c
+        }
+        claudeUsages = [ClaudeUsage?](repeating: nil, count: accounts.count)
+        claudeStatuses = [String](repeating: L("尚未获取"), count: accounts.count)
+        claudeFetching = [Bool](repeating: false, count: accounts.count)
+        lastClaudeFetch = [Date](repeating: .distantPast, count: accounts.count)
+        if claudePrimary >= accounts.count { claudePrimary = 0 }
+    }
+
+    /// dev43 "web" cookie source: read the account's session out of
+    /// its own web window's data store and mirror it into the
+    /// account's cookie key, so the API client and the window always
+    /// ride the same session. Reports whether a muse.ai session was
+    /// found at all.
+    /// WKWebsiteDataStore(forIdentifier:) must be obtained on the
+    /// main thread: with a cold store (its web window closed and
+    /// released, dev51) a call from the URLSession delegate queue
+    /// traps inside WebKit — EXC_BREAKPOINT in allDataStores(),
+    /// crash 2026-11-22 14:15 on the healer path right after a
+    /// cookie-source switch. Hop to main first; every harvest
+    /// caller (fetch, healer, Settings) funnels through here.
+    private func harvestWebCookie(slot i: Int, done: @escaping (Bool) -> Void) {
+        if Thread.isMainThread {
+            harvestWebCookieOnMain(slot: i, done: done)
+        } else {
+            logLine("harvest hop to main (slot \(i + 1))")
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { done(false); return }
+                self.harvestWebCookieOnMain(slot: i, done: done)
+            }
+        }
+    }
+
+    private func harvestWebCookieOnMain(slot i: Int, done: @escaping (Bool) -> Void) {
+        guard let id = claudeAccountID(at: i),
+              let uuid = UUID(uuidString: claudeAccounts()[i].storeID) else { done(false); return }
+        let store = WKWebsiteDataStore(forIdentifier: uuid)
+        store.httpCookieStore.getAllCookies { cookies in
+            let mine = cookies.filter { $0.domain.hasSuffix("muse.ai") && !$0.value.isEmpty }
+            guard !mine.isEmpty else { done(false); return }
+            let header = mine.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            let key = claudeCookieKey(id)
+            if UserDefaults.standard.string(forKey: key) != header {
+                UserDefaults.standard.set(header, forKey: key)
+                logLine("Muse[\(i + 1)] web cookie harvested (\(mine.count) cookies)")
+            }
+            done(true)
+        }
+    }
+
     private func claudeSurface(_ i: Int) -> String {
-        let def = i == 0 ? "app" : "web"
-        return UserDefaults.standard.string(forKey: "qm_claude_surface\(i + 1)") ?? def
+        guard let id = claudeAccountID(at: i) else { return "web" }
+        let stored = UserDefaults.standard.string(forKey: "qm_claude_surface_" + id) ?? (id == "a1" ? "app" : "web")
+        // Only the primary account may open in the Muse app: the
+        // app holds exactly one sign-in, so an "app" surface on any
+        // other account would land in the primary's conversations.
+        return (stored == "app" && i != claudePrimary) ? "web" : stored
     }
 
     /// Parse a stored Cookie header into real cookies for muse.ai.
@@ -1243,23 +2386,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         return out
     }
 
-    /// Pre-build the web window of every account whose open-mode is "web"
-    /// (hidden, shortly after launch), so a click only has to show an
-    /// already-loaded page instead of cold-starting a web view.
-    private func prewarmWeb() {
-        for i in 0...1 where hasCookie(i) && claudeSurface(i) == "web" {
-            let raw = UserDefaults.standard.string(forKey: i == 0 ? kCookieKey : kCookie2Key) ?? ""
-            if webWCs[i] == nil {
-                webWCs[i] = ClaudeWebWindowController(cookies: museCookies(from: raw), stamp: raw, slot: i)
-                webWCs[i]?.window?.title = L("%@ · Muse 网页", claudeName(i))
-                webStamps[i] = raw
-                logLine("Muse webview prewarmed slot \(i + 1)")
+    @objc private func openClaudeRowClicked(_ sender: NSButton) { openClaudeSurface(slot: sender.tag) }
+
+    /// The account's web-window controller, created or rebuilt when
+    /// its cookie changed. Shared by the plain surface open and by
+    /// conversation jumps.
+    private func ensureWebWC(_ i: Int) -> ClaudeWebWindowController? {
+        guard let id = claudeAccountID(at: i) else { return nil }
+        let webMode = claudeCookieMode(i) == "web"
+        let raw = UserDefaults.standard.string(forKey: claudeCookieKey(id)) ?? ""
+        // Web-mode windows own their session: never seeded from the
+        // mirrored cookie and never rebuilt for cookie churn — the
+        // stamp is the store id, constant for the account's life.
+        let stamp = webMode ? "web:" + claudeAccounts()[i].storeID : raw
+        if webWCs[i] == nil || webStamps[i] != stamp {
+            webWCs[i]?.close()
+            let wc = ClaudeWebWindowController(cookies: webMode ? [] : museCookies(from: raw), stamp: stamp, slot: i, storeID: claudeAccounts()[i].storeID)
+            wc.onAddToShortcuts = { [weak self] slot, name, url in
+                self?.addClaudeLinkFromWeb(slot: slot, name: name, url: url)
             }
+            wc.onClosed = { [weak self] closed in
+                guard let self = self else { return }
+                // Identity check: a rebuild may already have put a
+                // newer controller in this slot (this one was closed
+                // by the rebuild itself); release only our own entry.
+                if self.webWCs[closed.slot] === closed {
+                    self.webWCs[closed.slot] = nil
+                    self.webStamps[closed.slot] = nil
+                    logLine("Muse webview slot \(closed.slot + 1) released on close")
+                }
+            }
+            webWCs[i] = wc
+            webStamps[i] = stamp
         }
+        return webWCs[i]
     }
 
-    @objc private func openClaudeRow1() { openClaudeSurface(slot: muRowSlot[0]) }
-    @objc private func openClaudeRow2() { openClaudeSurface(slot: muRowSlot[1]) }
+    /// Show an account's web window without navigating anywhere.
+    /// Used by the plain surface open for "web" accounts, and by
+    /// the panel's web-window button for "app" accounts — their
+    /// conversations can only be captured from a web window (the
+    /// app offers no link), so the window must be reachable for
+    /// every account.
+    private func showWebWindow(_ i: Int) {
+        guard let wc = ensureWebWC(i) else { return }
+        wc.window?.title = L("%@ · Muse 网页", claudeName(i))
+        NSApp.activate(ignoringOtherApps: true)
+        wc.showWindow(nil)
+        wc.window?.makeKeyAndOrderFront(nil)
+    }
 
     /// Wake one account where it lives: the official app for "app" accounts,
     /// muse.ai in that account's own Chrome profile for "web" accounts.
@@ -1273,41 +2448,252 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             }
             return
         }
-        let raw = UserDefaults.standard.string(forKey: i == 0 ? kCookieKey : kCookie2Key) ?? ""
-        if webWCs[i] == nil || webStamps[i] != raw {
-            webWCs[i]?.close()
-            webWCs[i] = ClaudeWebWindowController(cookies: museCookies(from: raw), stamp: raw, slot: i)
-            webStamps[i] = raw
+        showWebWindow(i)
+        logLine("Muse open webview slot \(i + 1)")
+    }
+
+    /// Quick-jump to one Muse conversation through the account it
+    /// belongs to (user request 2026-11-10: same wake-and-jump as
+    /// the Codex/GPT shortcuts, app and web both). "app" accounts
+    /// hand the link to the Muse app with the usual cold-start
+    /// re-delivery; whether the app routes a muse.ai URL to the
+    /// conversation is its own call — if the hand-off errors, or
+    /// the app is missing, the account's web window is the
+    /// guaranteed landing. "web" accounts jump in their web window.
+    private func jumpToClaudeConversation(slot i: Int, url: URL) {
+        if claudeSurface(i) == "app" {
+            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.meta.endo") {
+                logLine("Muse jump app slot \(i + 1) \(url.absoluteString)")
+                ShortcutsController.deliver(url, to: appURL) { [weak self] in
+                    logLine("Muse jump app hand-off failed, web fallback slot \(i + 1)")
+                    self?.openClaudeWebJump(slot: i, url: url)
+                }
+                return
+            }
+            logLine("Muse jump: app not found, web fallback slot \(i + 1)")
         }
-        guard let wc = webWCs[i] else { return }
+        openClaudeWebJump(slot: i, url: url)
+    }
+
+    private func openClaudeWebJump(slot i: Int, url: URL) {
+        guard let wc = ensureWebWC(i) else { return }
         wc.window?.title = L("%@ · Muse 网页", claudeName(i))
         NSApp.activate(ignoringOtherApps: true)
         wc.showWindow(nil)
         wc.window?.makeKeyAndOrderFront(nil)
-        logLine("Muse open webview slot \(i + 1)")
+        wc.navigate(to: url)
+        logLine("Muse jump web slot \(i + 1) \(url.absoluteString)")
+    }
+
+    // MARK: Muse conversation shortcuts (per account, panel-owned)
+
+    private func claudeLinks(_ slot: Int) -> [ClaudeLink] {
+        guard let id = claudeAccountID(at: slot),
+              let data = UserDefaults.standard.data(forKey: "qm_claude_links_" + id),
+              let list = try? JSONDecoder().decode([ClaudeLink].self, from: data) else { return [] }
+        return list
+    }
+
+    private func setClaudeLinks(_ slot: Int, _ list: [ClaudeLink]) {
+        if let data = try? JSONEncoder().encode(list) {
+            if let id = claudeAccountID(at: slot) {
+                UserDefaults.standard.set(data, forKey: "qm_claude_links_" + id)
+            }
+        }
+        logLine("Muse links saved slot \(slot + 1) n=\(list.count)")
+        claudeLinksDirty = true
+    }
+
+    /// A web window's right-click "add current conversation": the
+    /// page title becomes the entry name (generic titles fall back
+    /// to a plain label; renaming lives in the editor). Duplicate
+    /// URLs are refused with their own title-bar flash.
+    private func addClaudeLinkFromWeb(slot: Int, name: String, url: URL) {
+        let link = url.absoluteString
+        var list = claudeLinks(slot)
+        if list.contains(where: { $0.url == link }) {
+            webWCs[slot]?.flashTitle(L("已在快捷对话中"))
+            logLine("Muse link add skipped (dup) slot \(slot + 1)")
+            return
+        }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = (trimmed.isEmpty || trimmed == "Muse" || trimmed == "muse.ai") ? L("对话") : trimmed
+        list.append(ClaudeLink(name: display, url: link))
+        setClaudeLinks(slot, list)
+        rebuildClaudeLinkBoxes()
+        webWCs[slot]?.flashTitle(L("已加入快捷对话"))
+        logLine("Muse link added slot \(slot + 1) \(link)")
+    }
+
+    /// Panel display order: primary account first, the rest in
+    /// roster order (dev43).
+    private func claudeDisplayOrder() -> [Int] {
+        let n = claudeAccounts().count
+        guard n > 0 else { return [] }
+        let p = min(claudePrimary, n - 1)
+        return [p] + (0..<n).filter { $0 != p }
+    }
+
+    /// Rebuild the Muse panel's account rows from the roster.
+    /// Called at panel build, on roster changes and on primary
+    /// changes. Each row: usage line, extra/open line, quick-link
+    /// box, and (for non-primary rows) a set-primary button.
+    private func rebuildClaudeRows() {
+        for v in muRowsStack.arrangedSubviews { muRowsStack.removeArrangedSubview(v); v.removeFromSuperview() }
+        muRowViews = []
+        for (pos, account) in claudeDisplayOrder().enumerated() {
+            if pos > 0 {
+                let sep = separator()
+                muRowsStack.addArrangedSubview(sep)
+                sep.widthAnchor.constraint(equalToConstant: 252).isActive = true
+            }
+            let rv = ClaudeRowViews(account: account)
+            rv.extra.font = NSFont.systemFont(ofSize: 11.5)
+            rv.extra.lineBreakMode = .byTruncatingTail
+            rv.extra.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            rv.openBtn.target = self; rv.openBtn.action = #selector(openClaudeRowClicked(_:))
+            rv.openBtn.bezelStyle = .rounded; rv.openBtn.font = NSFont.systemFont(ofSize: 12)
+            rv.openBtn.tag = account
+            let openRow = NSStackView(views: [rv.extra, flexSpacer(), rv.openBtn])
+            openRow.orientation = .horizontal; openRow.spacing = 8; openRow.alignment = .centerY
+            openRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
+            rv.linkBox.orientation = .vertical; rv.linkBox.alignment = .leading; rv.linkBox.spacing = 3
+            rv.linkBox.widthAnchor.constraint(equalToConstant: 252).isActive = true
+            muRowsStack.addArrangedSubview(rv.row)
+            muRowsStack.addArrangedSubview(openRow)
+            muRowsStack.addArrangedSubview(rv.linkBox)
+            if account != claudePrimary {
+                rv.primaryBtn.target = self; rv.primaryBtn.action = #selector(setClaudePrimaryClicked(_:))
+                rv.primaryBtn.bezelStyle = .rounded; rv.primaryBtn.font = NSFont.systemFont(ofSize: 12)
+                rv.primaryBtn.tag = account
+                muRowsStack.addArrangedSubview(rightRow(rv.primaryBtn))
+            }
+            muRowViews.append(rv)
+        }
+        rebuildClaudeLinkBoxes()
+    }
+
+    private func rebuildClaudeLinkBoxes() {
+        for rv in muRowViews { rebuildClaudeLinkBox(rv.linkBox, account: rv.account) }
+    }
+
+    private func rebuildClaudeLinkBox(_ box: NSStackView, account slot: Int) {
+        for v in box.arrangedSubviews { box.removeArrangedSubview(v); v.removeFromSuperview() }
+        let head = sectionHead(L("快捷对话"))
+        box.addArrangedSubview(head)
+        for (idx, link) in claudeLinks(slot).enumerated() {
+            let b = NSButton(title: "↗ " + (link.name.isEmpty ? link.url : link.name),
+                             target: self, action: #selector(jumpClaudeLinkClicked(_:)))
+            b.isBordered = false
+            b.alignment = .left
+            b.font = NSFont.systemFont(ofSize: 12)
+            b.contentTintColor = .controlAccentColor
+            b.cell?.lineBreakMode = .byTruncatingTail
+            b.tag = slot * 1000 + idx
+            b.translatesAutoresizingMaskIntoConstraints = false
+            b.widthAnchor.constraint(lessThanOrEqualToConstant: 252).isActive = true
+            box.addArrangedSubview(b)
+        }
+        let mg = NSButton(title: L("管理…"), target: self, action: #selector(manageClaudeLinksClicked(_:)))
+        mg.tag = slot
+        mg.isBordered = false
+        mg.font = NSFont.systemFont(ofSize: 11.5)
+        mg.contentTintColor = .secondaryLabelColor
+        let mgRow = NSStackView()
+        mgRow.orientation = .horizontal
+        // "App" accounts get a web-window entry here: their
+        // conversations can only be captured from a web window
+        // (the app hands out no link), so the capture path must
+        // be reachable without switching the account's surface.
+        if claudeSurface(slot) == "app" {
+            let wb = NSButton(title: L("网页窗"), target: self, action: #selector(openWebWinClicked(_:)))
+            wb.tag = slot
+            wb.isBordered = false
+            wb.font = NSFont.systemFont(ofSize: 11.5)
+            wb.contentTintColor = .controlAccentColor
+            mgRow.addArrangedSubview(wb)
+        }
+        mgRow.addArrangedSubview(flexSpacer())
+        mgRow.addArrangedSubview(mg)
+        mgRow.translatesAutoresizingMaskIntoConstraints = false
+        mgRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
+        box.addArrangedSubview(mgRow)
+    }
+
+    @objc private func jumpClaudeLinkClicked(_ sender: NSButton) {
+        let slot = sender.tag / 1000, idx = sender.tag % 1000
+        let links = claudeLinks(slot)
+        guard links.indices.contains(idx),
+              let url = URL(string: links[idx].url.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        claudePopover.performClose(nil)
+        jumpToClaudeConversation(slot: slot, url: url)
+    }
+
+    @objc private func manageClaudeLinksClicked(_ sender: NSButton) { openClaudeLinkEditor(slot: sender.tag) }
+
+    @objc private func openWebWinClicked(_ sender: NSButton) {
+        claudePopover.performClose(nil)
+        showWebWindow(sender.tag)
+        logLine("Muse panel webwin slot \(sender.tag + 1)")
+    }
+
+    private func openClaudeLinkEditor(slot: Int) {
+        let wc = ClaudeLinkEditorController(slot: slot, accountName: claudeName(slot), links: claudeLinks(slot)) { [weak self] list in
+            guard let self = self else { return }
+            self.setClaudeLinks(slot, list)
+            self.rebuildClaudeLinkBoxes()
+        }
+        claudeLinkEditorWC = wc
+        NSApp.activate(ignoringOtherApps: true)
+        wc.showWindow(nil)
+        wc.window?.makeKeyAndOrderFront(nil)
     }
 
     private func claudeName(_ i: Int) -> String {
-        let s = (UserDefaults.standard.string(forKey: i == 0 ? "qm_claude_name1" : "qm_claude_name2") ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.isEmpty ? L("账号 %d", i + 1) : s
+        claudeCustomName(i) ?? L("账号 %d", i + 1)
     }
 
     private func claudeCustomName(_ i: Int) -> String? {
-        let s = (UserDefaults.standard.string(forKey: i == 0 ? "qm_claude_name1" : "qm_claude_name2") ?? "")
+        guard let id = claudeAccountID(at: i) else { return nil }
+        let s = (UserDefaults.standard.string(forKey: "qm_claude_name_" + id) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return s.isEmpty ? nil : s
     }
 
     private var compactMode: Bool { UserDefaults.standard.bool(forKey: "qm_compact") }
+
+    /// Settings: when on, the bar keeps itself whole — it never
+    /// shrinks or hides the system item to make room for other
+    /// apps' icons; if space runs out, macOS parks what it parks.
+    private var barSelfPriority: Bool { UserDefaults.standard.bool(forKey: "qm_bar_self_priority") }
+
+    /// Adaptive bar rungs (after Glancebar's "never evicted" design):
+    /// 0 = full titles with countdowns, 1 = percentages/pool only,
+    /// 2 = rung 1 plus the system item hides itself. evaluateBarRung
+    /// moves between them from measured menu-bar space.
+    private var barRung = 0
+    private var occMissStreak = 0
+    private var roomyStreak = 0
+    /// Last headroom measured on a notch screen. Step-up answers to
+    /// this whenever a notch screen is connected (see evaluateBarRung).
+    private var notchHeadroom: CGFloat? = nil
+    private var lastRungChange = Date.distantPast
+    private var rungUpDelay: TimeInterval = 60
+    private var rungEvaluating = false
+    private var rungApplying = false
+    private var showCountdown: Bool { !compactMode && barRung == 0 }
     private var claudePrimary: Int {
-        get { UserDefaults.standard.integer(forKey: "qm_claude_primary") == 1 ? 1 : 0 }
+        get { min(max(UserDefaults.standard.integer(forKey: "qm_claude_primary"), 0), max(0, claudeAccounts().count - 1)) }
         set { UserDefaults.standard.set(newValue, forKey: "qm_claude_primary") }
     }
 
     private func hasCookie(_ i: Int) -> Bool {
-        let key = i == 0 ? kCookieKey : kCookie2Key
-        return !(UserDefaults.standard.string(forKey: key) ?? "").isEmpty
+        // "web" accounts are configured by construction: their
+        // session lives in the web window's store, and a fetch
+        // reports 未在网页窗登录 until the user signs in there.
+        if claudeCookieMode(i) == "web" { return true }
+        guard let id = claudeAccountID(at: i) else { return false }
+        return !(UserDefaults.standard.string(forKey: claudeCookieKey(id)) ?? "").isEmpty
     }
     private var todayStat = DayStat()
     private var weekStat = DayStat()
@@ -1315,11 +2701,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     private var lastCodexFetch = Date.distantPast
     private var lastCreditsFetch = Date.distantPast
-    private var lastClaudeFetch: [Date] = [.distantPast, .distantPast]
+    private var lastClaudeFetch: [Date] = []
     private var lastStatsFetch = Date.distantPast
     private var codexFetching = false
     private var creditsFetching = false
-    private var claudeFetching: [Bool] = [false, false]
+    private var claudeFetching: [Bool] = []
     private var statsFetching = false
 
     private var cookieWC: CookieWindowController?
@@ -1354,6 +2740,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private let muLangPop = NSPopUpButton()
     private let pingAuto = NSSwitch()
     private let pingAutoWeekly = NSSwitch()
+    private let pingModeSeg = NSSegmentedControl()
+    private let pingPlanHourPop = NSPopUpButton()
+    private let pingPlanWinPop = NSPopUpButton()
+    private let pingPlanRow = NSStackView()
+    private let pingPlanTotal = NSTextField(labelWithString: "")
     private let digestHead = NSTextField(labelWithString: L("每日小结"))
     private let digestSwitch = NSSwitch()
     private let digestHourPop = NSPopUpButton()
@@ -1364,15 +2755,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var pingCooldownUntil = Date.distantPast
     private var pingTouched = false
     // Muse panel (two accounts)
-    private let muRow1 = BarRow()
-    private let muExtra1 = TipTextField.makeLabel("")
-    private let muRow2 = BarRow()
-    private let muExtra2 = TipTextField.makeLabel("")
+    /// dev43: one view bundle per Muse account row in the panel,
+    /// rebuilt whenever the roster or the primary changes. Rows are
+    /// displayed primary-first; each bundle knows its account index.
+    private final class ClaudeRowViews {
+        let account: Int
+        let row = BarRow()
+        let extra = TipTextField.makeLabel("")
+        let openBtn = NSButton(title: "", target: nil, action: nil)
+        let primaryBtn = NSButton(title: "", target: nil, action: nil)
+        /// Per-account quick-jump link list, shown under the
+        /// account's row in this panel only (kept apart from the
+        /// Codex/GPT list).
+        let linkBox = NSStackView()
+        init(account: Int) { self.account = account }
+    }
+    private var muRowViews: [ClaudeRowViews] = []
+    private let muRowsStack = NSStackView()
+    /// Scroll container for the account list in the Muse panel
+    /// (dev52): with five accounts the bare stack outgrew the
+    /// screen and the popover's bottom rows were unreachable.
+    /// Only the account list scrolls; the title, auto-switch row,
+    /// language row and buttons stay fixed outside it.
+    private let muScrollView = NSScrollView()
+    private var muScrollHeight: NSLayoutConstraint?
+    /// The height the scroll area is currently allowed: the full
+    /// rows height, capped by syncPanelSize so the whole popover
+    /// fits the screen. measuredHeight reports this for the
+    /// scroll view (an NSScrollView's own fitting size says
+    /// nothing about its document).
+    private var muScrollCappedHeight: CGFloat = 0
+    private var claudeLinksDirty = false
+    private var claudeLinkEditorWC: ClaudeLinkEditorController?
     private let muUpdated = TipTextField.makeLabel("")
-    private let muSwap = NSButton(title: "", target: nil, action: nil)
-    private let muOpen1 = NSButton(title: L("打开"), target: nil, action: nil)
-    private let muOpen2 = NSButton(title: L("打开"), target: nil, action: nil)
-    private var muRowSlot = [0, 1]
     private var webWCs: [Int: ClaudeWebWindowController] = [:]
     private var webStamps: [Int: String] = [:]
     private let muAutoSwitch = NSSwitch()
@@ -1381,21 +2796,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private lazy var codexAppIcon = appIconImage(bundleIds: ["com.openai.chatgpt", "com.openai.codex"], fallbackSymbol: "terminal")
     private lazy var claudeAppIcon = appIconImage(bundleIds: ["com.meta.endo"], fallbackSymbol: "sparkles")
 
+    /// An accessory app ships without a main menu, which silently
+    /// kills the standard key equivalents (Cmd+X/C/V/A) in every
+    /// window: AppKit dispatches them through the Edit menu, and
+    /// there was none. Copy/paste in the web windows was dead
+    /// because of this (reported 2026-11-09). The menu is never
+    /// displayed (accessory policy) but key dispatch works.
+    private func installMainMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: L("退出 QuotaMeter"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+        let winItem = NSMenuItem()
+        let winMenu = NSMenu(title: L("窗口"))
+        winMenu.addItem(NSMenuItem(title: L("关闭窗口"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        winItem.submenu = winMenu
+        main.addItem(winItem)
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: L("编辑"))
+        edit.addItem(NSMenuItem(title: L("撤销"), action: Selector("undo:"), keyEquivalent: "z"))
+        let redo = NSMenuItem(title: L("重做"), action: Selector("redo:"), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(redo)
+        edit.addItem(.separator())
+        edit.addItem(NSMenuItem(title: L("剪切"), action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        edit.addItem(NSMenuItem(title: L("拷贝"), action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        edit.addItem(NSMenuItem(title: L("粘贴"), action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        edit.addItem(NSMenuItem(title: L("全选"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editItem.submenu = edit
+        main.addItem(editItem)
+        NSApp.mainMenu = main
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        rotateLogIfNeeded()
+        installMainMenu()
+        rebuildClaudeClients()
+        ChromeImport.runSelfTestIfNeeded()
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             logLine("notification authorization: \(granted)")
         }
         backfillPingTokens()
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.evaluateBarRung()
+        }
         NotificationCenter.default.addObserver(forName: Notification.Name("qmTextWrapToggled"), object: nil, queue: .main) { [weak self] _ in
             guard let self = self else { return }
             for pop in [self.codexPopover, self.claudePopover, self.sysPopover] where pop.isShown {
                 self.syncPanelSize(pop)
             }
         }
-        codexItem = makeItem(image: ringIconImage(remaining: nil, icon: codexAppIcon), action: #selector(toggleCodex))
-        claudeItem = makeItem(image: ringIconImage(remaining: nil, icon: claudeAppIcon), action: #selector(toggleClaude))
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.syncExternalBrightness()
+        }
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.syncExternalBrightness()
+        }
+        if let b = DispBright.builtinID(), let bv = DispBright.get(b) {
+            let exts = DispBright.externalIDs().compactMap { DispBright.get($0) }
+            logLine("dispbright: builtin=\(String(format: "%.3f", bv)) ext=\(exts.map { String(format: "%.3f", $0) }.joined(separator: ","))")
+        }
+        repairBarPositions()
+        codexItem = makeItem(image: ringIconImage(remaining: nil, icon: codexAppIcon), action: #selector(toggleCodex), name: "qm.codex2")
+        claudeItem = makeItem(image: ringIconImage(remaining: nil, icon: claudeAppIcon), action: #selector(toggleClaude), name: "qm.claude")
         if let b = codexItem.button {
             codexHover.onEnter = { [weak self] in self?.codexHovering = true; self?.updateCodexUI() }
             codexHover.onExit = { [weak self] in self?.codexHovering = false; self?.updateCodexUI() }
@@ -1409,6 +2876,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             b.addTrackingArea(ta)
         }
         sysItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        sysItem.autosaveName = "qm.sys"
+        sysItem.length = 22
         if let b = sysItem.button {
             let img = NSImage(systemSymbolName: "gauge.medium", accessibilityDescription: nil)
                 ?? NSImage(systemSymbolName: "gauge", accessibilityDescription: nil)
@@ -1419,28 +2888,362 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             b.target = self
             b.toolTip = L("系统资源占用（内存 / 能耗 Top 5）")
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self = self else { return }
+            for item in [self.claudeItem, self.codexItem, self.sysItem] {
+                guard let item else { continue }
+                let f = item.button?.window?.frame
+                logLine("bar census: \(item.autosaveName) vis=\(item.isVisible) len=\(Int(item.length)) frame=\(f.map { "[\(Int($0.minX))..\(Int($0.maxX))]" } ?? "none")")
+            }
+        }
         buildPanels()
         schedulerTick()
         let t = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.schedulerTick() }
         t.tolerance = 5
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in self?.prewarmWeb() }
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .sound])
     }
 
-    /// Keep a status item exactly as wide as the longest title it can
-    /// currently show (both hover states are passed as candidates): no
-    /// padding out to a theoretical worst case, and no resizing when the
-    /// hovered title swaps.
+    /// Fit a status item to the longest of the titles it can show
+    /// WITHOUT a data change (its hover states, in the current
+    /// rung's format — see evaluateBarRung): hovering then never
+    /// resizes anything, which matters beside the notch, where a
+    /// few points of growth make macOS evict a neighbouring item.
+    /// Growth is instant (a longer title never clips); shrinking is
+    /// lazy (2s), so brief states do not make neighbours jump.
+    private var itemShrinkWork: [ObjectIdentifier: DispatchWorkItem] = [:]
+
     private func fitItemLength(_ item: NSStatusItem, candidates: [String]) {
         guard let b = item.button else { return }
         let font = b.font ?? NSFont.systemFont(ofSize: 12)
         var w: CGFloat = 0
         for t in candidates { w = max(w, (t as NSString).size(withAttributes: [.font: font]).width) }
         let target = ceil(22 + 5 + w + 3)
-        if abs(item.length - target) > 0.5 { item.length = target }
+        let key = ObjectIdentifier(item)
+        if target > item.length + 0.5 {
+            itemShrinkWork[key]?.cancel()
+            itemShrinkWork[key] = nil
+            item.length = target
+        } else if target < item.length - 0.5 {
+            itemShrinkWork[key]?.cancel()
+            if rungApplying {
+                item.length = target
+                return
+            }
+            let work = DispatchWorkItem { [weak item] in
+                guard let item else { return }
+                item.length = target
+            }
+            itemShrinkWork[key] = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+        } else {
+            // Same width as the title now on screen — but an older
+            // pending shrink may still be armed against a title that
+            // is gone. Disarm it: left armed, it fires 2s later and
+            // clips the current title (hovering back and forth over
+            // the Codex item made its countdown vanish, 2026-11-09).
+            itemShrinkWork[key]?.cancel()
+            itemShrinkWork[key] = nil
+        }
+    }
+
+    /// Measure the space our items actually got and step down before
+    /// macOS evicts one of them. There is no overflow warning: an
+    /// item that no longer fits beside the notch is silently parked
+    /// under it or off the left edge (measured by hop.tools), but
+    /// its window frame still reports where it landed — that, plus
+    /// the screen's auxiliary top areas, is the ground truth here.
+    /// Stepping down is immediate; stepping up needs real headroom
+    /// (>= 120pt, or a notch-less screen) and a quiet interval that
+    /// doubles after each eviction, so the bar cannot flap.
+    /// The system can hide an item behind our back: a command-drag
+    /// off the menu bar flips isVisible from the system side and,
+    /// with an autosaveName set, that hidden state persists across
+    /// launches — while applyBarRung only writes visibility on rung
+    /// changes, so nothing ever brought the item back (2026-11-13:
+    /// the gauge stayed gone under self-priority exactly this way;
+    /// sysprobe caught vis=false at process start, rung 0, no rung
+    /// line ever logged). Re-assert our own visibility state on
+    /// every evaluation pass; this only fires when something is
+    /// actually wrong.
+    /// dev53: the two rings took turns holding one menu-bar slot
+    /// (user report 2026-11-16: drag one out and it appears, but
+    /// the other vanishes — Muse and GPT can never show at the
+    /// same time). The autosaveNames are distinct in code, so the
+    /// suspicion falls on the persisted preferred positions: if
+    /// two records collapsed onto the same coordinate under some
+    /// earlier build, every launch faithfully restores the fight.
+    /// Census every StatusItem record once at launch (positions
+    /// and visibility flags only — numbers, nothing sensitive),
+    /// and if two of our three positions sit on top of each other,
+    /// clear all three and let the system seat the items fresh in
+    /// creation order.
+    private func repairBarPositions() {
+        logLine("bar config: selfPriority=\(barSelfPriority) rung=\(barRung)")
+        let keys = UserDefaults.standard.dictionaryRepresentation().keys
+            .filter { $0.contains("StatusItem") }.sorted()
+        for k in keys {
+            let v = UserDefaults.standard.object(forKey: k)
+            logLine("bar record: \(k) = \(v.map { "\($0)" } ?? "nil")")
+        }
+        // dev56: the codex item was re-seated under a fresh
+        // autosaveName (qm.codex2) after its qm.codex seat ended up
+        // fully hidden behind the notch (user: "根本看不到 GPT").
+        // A name with no saved position is seated by the system at
+        // the left end of the extras row — the visible empty area —
+        // like any newly added menu bar app. Drop the trapped
+        // legacy record; the repair/census logic follows the new
+        // name from here on.
+        if UserDefaults.standard.object(forKey: "NSStatusItem Preferred Position qm.codex") != nil {
+            UserDefaults.standard.removeObject(forKey: "NSStatusItem Preferred Position qm.codex")
+            logLine("bar record: legacy qm.codex position removed (item reseated as qm.codex2)")
+        }
+        let names = ["qm.claude", "qm.codex2", "qm.sys"]
+        var pos: [String: Double] = [:]
+        for n in names {
+            if let d = UserDefaults.standard.object(forKey: "NSStatusItem Preferred Position " + n) as? NSNumber {
+                pos[n] = d.doubleValue
+            }
+        }
+        let vals = Array(pos.values)
+        var collision = false
+        for i in vals.indices { for j in vals.indices where j > i {
+            if abs(vals[i] - vals[j]) < 4 { collision = true }
+        } }
+        if collision {
+            for n in names {
+                UserDefaults.standard.removeObject(forKey: "NSStatusItem Preferred Position " + n)
+            }
+            logLine("bar position collision cleared: \(pos)")
+        }
+        // dev54: an item whose anchor lands it behind the notch is
+        // invisible on the built-in screen while every ladder
+        // detector still sees a healthy in-bounds "visible" window
+        // — the notch is mid-screen, not an edge. Census proof
+        // (2026-11-16 16:03): codex anchor 678 seated its frame at
+        // [739..854] on the 1512-wide built-in; the notch spans
+        // ~[662..851], so the ring sat under it all day while Muse
+        // [998..1113] and sys [1113..1151] showed fine — and the
+        // user's drag reshuffle seated Muse into the same dead
+        // zone instead ("only one of the two can show"). If a
+        // notched screen is connected, compute each item's
+        // prospective frame from its anchor (re-read fresh: the
+        // collision pass above may have cleared keys) and shift
+        // any intersecting anchor right until it clears the notch.
+        if let ns = NSScreen.screens.first(where: { $0.auxiliaryTopLeftArea != nil && $0.auxiliaryTopRightArea != nil }),
+           let auxL = ns.auxiliaryTopLeftArea, let auxR = ns.auxiliaryTopRightArea {
+            let W = ns.frame.width
+            let notchMin = auxL.maxX - ns.frame.minX
+            let notchMax = auxR.minX - ns.frame.minX
+            let estLen: [String: Double] = ["qm.claude": 130, "qm.codex2": 130, "qm.sys": 40]
+            var orig: [String: Double] = [:]
+            for n in names {
+                if let d = UserDefaults.standard.object(forKey: "NSStatusItem Preferred Position " + n) as? NSNumber {
+                    orig[n] = d.doubleValue
+                }
+            }
+            // dev55: dev54's absolute shift (clear the notch by 8)
+            // under-delivered — foreign items whose anchors fall
+            // between ours and the right edge interleave and pack
+            // the shifted item back left (census: anchor 526 still
+            // landed at [812..927], straddling the notch edge 848).
+            // Reseat a trapped item so it HUGS its nearest healthy
+            // right-of-notch neighbour instead (neighbour anchor
+            // + 6): the interleave window shrinks to 6pt, too small
+            // for any foreign item to squeeze into. A 20pt safety
+            // band right of the notch counts as trapped, since the
+            // prospective frame ignores packing slop.
+            func trapped(_ n: String) -> Bool {
+                guard let p = orig[n], let len = estLen[n] else { return false }
+                let hi = W - p, lo = hi - len
+                return lo < notchMax + 20 && hi > notchMin
+            }
+            func rightOfNotch(_ n: String) -> Bool {
+                guard let p = orig[n], let len = estLen[n] else { return false }
+                return (W - p) - len >= notchMax
+            }
+            for n in names where trapped(n) {
+                let hug = names.filter { $0 != n && !trapped($0) && rightOfNotch($0) && (orig[$0] ?? .infinity) < (orig[n] ?? 0) }
+                    .max(by: { (orig[$0] ?? 0) < (orig[$1] ?? 0) })
+                let newPos: Double
+                if let hug {
+                    newPos = (orig[hug] ?? 0) + 6
+                } else {
+                    newPos = max(0, W - notchMax - (estLen[n] ?? 130) - 70)
+                }
+                UserDefaults.standard.set(newPos, forKey: "NSStatusItem Preferred Position " + n)
+                logLine("bar notch repair: \(n) anchor \(Int(orig[n] ?? -1)) -> \(Int(newPos)) (notch [\(Int(notchMin))..\(Int(notchMax))], hug=\(hug ?? "none"))")
+            }
+        }
+    }
+
+    private func reassertItemVisibility() {
+        for item in [codexItem, claudeItem] {
+            if let item, !item.isVisible {
+                item.isVisible = true
+                logLine("item visibility re-asserted: \(item.autosaveName)")
+            }
+        }
+        // dev74: the dashboard item is never hidden at any rung.
+        // It is a 22 pt icon — hiding it bought almost no space
+        // and cost it its seat: macOS re-seats a re-shown item by
+        // its rough right-edge record, so it kept coming back in
+        // the wrong place (user report 2026-11-22). Shrink-only.
+        if let sysItem, !sysItem.isVisible {
+            sysItem.isVisible = true
+            logLine("sys item visibility re-asserted: true (rung \(barRung))")
+        }
+    }
+
+    private func evaluateBarRung(fromTick: Bool = false) {
+        guard !rungEvaluating else { return }
+        rungEvaluating = true
+        defer { rungEvaluating = false }
+        reassertItemVisibility()
+        if barSelfPriority {
+            if barRung != 0 {
+                let oldRung = barRung
+                barRung = 0
+                lastRungChange = Date()
+                logLine("rung \(oldRung)->0 (self priority)")
+                applyBarRung()
+            }
+            return
+        }
+        var evicted = false
+        var headroom: CGFloat? = nil
+        // dev56: notch geometry comes from the screen LIST, not
+        // from the items' own window screen. The three items share
+        // one window that migrates with menu-bar focus, and that
+        // window's screen never exposed aux areas to this loop —
+        // the notch branch stayed dead all day on 2026-11-16 while
+        // GPT sat under the notch (zero rung changes since 11-13),
+        // even though the launch repair, reading NSScreen.screens,
+        // finds the notch every time. Frames are global, so
+        // intersecting them with the notch rect is exact wherever
+        // the window currently sits; headroom is only sampled for
+        // frames inside the notched screen's own x-range, so a
+        // window parked on another display cannot poison it.
+        var notchRect: NSRect? = nil
+        var notchScreenFrame: NSRect? = nil
+        if let ns = NSScreen.screens.first(where: { $0.auxiliaryTopLeftArea != nil && $0.auxiliaryTopRightArea != nil }),
+           let auxL = ns.auxiliaryTopLeftArea, let auxR = ns.auxiliaryTopRightArea {
+            notchRect = NSRect(x: auxL.maxX, y: auxL.minY, width: auxR.minX - auxL.maxX, height: auxL.height)
+            notchScreenFrame = ns.frame
+        }
+        for item in [claudeItem, codexItem, sysItem] {
+            guard let item, let win = item.button?.window, let screen = win.screen else { continue }
+            let f = win.frame
+            if f.minX < screen.frame.minX - 2 { evicted = true }
+            if let nr = notchRect, let nsf = notchScreenFrame {
+                if f.maxX > nr.minX + 2, f.minX < nr.maxX - 2, f.maxY > nr.minY { evicted = true }
+                if f.maxX > nsf.minX, f.minX < nsf.maxX {
+                    headroom = min(headroom ?? .greatestFiniteMagnitude, f.minX - nr.maxX)
+                }
+            }
+        }
+        if fromTick, let nr = notchRect {
+            let strad = [claudeItem, codexItem, sysItem].compactMap { $0?.button?.window?.frame }
+                .filter { $0.maxX > nr.minX + 2 && $0.minX < nr.maxX - 2 }
+            if !strad.isEmpty {
+                let ws = codexItem?.button?.window?.screen
+                logLine("rung probe: straddle \(strad.map { "[\(Int($0.minX))..\(Int($0.maxX)) y\(Int($0.minY))..\(Int($0.maxY))]" }.joined(separator: ",")) evicted=\(evicted) head=\(headroom.map { Int($0) } ?? -1) rung=\(barRung) winScreenAux=\(ws?.auxiliaryTopLeftArea != nil) selfPri=\(barSelfPriority)")
+            }
+        }
+        // Occlusion: a parked item keeps a plausible frame (probe
+        // 2026-11-09 18:08: frame [866..996], geometry clean, yet
+        // occlusionState not-visible while its siblings read
+        // visible). Require two consecutive misses so launch and
+        // display transients cannot fire this.
+        var anyVisible = false
+        var anyMissing = false
+        for item in [claudeItem, codexItem, sysItem] {
+            guard let item, item.isVisible, let win = item.button?.window else { continue }
+            if win.occlusionState.contains(.visible) { anyVisible = true } else { anyMissing = true }
+        }
+        // A miss only counts as parking when a sibling IS visible.
+        // If every item reads dark at once, the whole menu bar is
+        // not rendering (display asleep, screen switched, full-
+        // screen space) — stepping down then hides items for no
+        // reason (false trip to rung 2 on 2026-11-09 18:43).
+        let occMissing = anyMissing && anyVisible
+        if occMissing { occMissStreak += 1 } else { occMissStreak = 0 }
+        let occFired = occMissStreak >= 2
+        // Step-up answers to the notch screen whenever one is
+        // connected. The three items are a single window that
+        // migrates with menu-bar focus, so a roomy reading on a
+        // notch-less external display must not promote a rung the
+        // built-in screen cannot fit (2026-11-09 21:41: promoted
+        // while focused on the external, GPT stayed parked on the
+        // built-in). headroom is only non-nil when this pass
+        // measured a notch screen, so it doubles as the notch
+        // sample; with no sample yet, promotion waits.
+        if let h = headroom { notchHeadroom = h }
+        let anyNotch = NSScreen.screens.contains { $0.auxiliaryTopLeftArea != nil }
+        let effUp: CGFloat? = anyNotch ? notchHeadroom : headroom
+        let upRoomy = effUp != nil ? effUp! >= 120 : !anyNotch
+        // Promotion needs a stable picture: two consecutive 30s
+        // ticks agreeing the bar is roomy and fully visible. The
+        // old rule read frames mid-relayout (a phantom head=137)
+        // and promoted straight back into the next parking.
+        let roomyNow = upRoomy && !anyMissing && !evicted
+        if fromTick {
+            if roomyNow { roomyStreak += 1 } else { roomyStreak = 0 }
+        }
+        let now = Date()
+        let tight = headroom != nil && headroom! < 16
+        // dev74: occlusion alone no longer steps the ladder down
+        // on the old two-miss fuse. In the two-display setup the
+        // items' shared window reads not-visible while it sits on
+        // the other screen, and that lie flapped the ladder on a
+        // ~90 s cycle (2026-11-21 23:18-23:35: six flips, each one
+        // re-seating the items). Occlusion now needs six
+        // consecutive misses and, by itself, can only reach
+        // rung 1; rung 2 wants geometric evidence (evicted/tight).
+        let occOnly = occFired && !evicted && !tight
+        let occArmed = occFired && occMissStreak >= 6
+        if evicted || tight || occArmed {
+            if barRung < 2 && now.timeIntervalSince(lastRungChange) >= 5 && !(occOnly && barRung >= 1) {
+                let old = barRung
+                barRung += 1
+                lastRungChange = now
+                roomyStreak = 0
+                if evicted || occArmed { rungUpDelay = min(rungUpDelay * 2, 600) }
+                logLine("rung \(old)->\(barRung) (\(evicted ? "evicted" : tight ? "tight" : "occ")) head=\(headroom.map { Int($0) } ?? -1)")
+                applyBarRung()
+            }
+            return
+        }
+        if barRung > 0, fromTick, roomyStreak >= 2, occMissStreak == 0,
+           now.timeIntervalSince(lastRungChange) >= rungUpDelay,
+           upRoomy {
+            let old = barRung
+            barRung -= 1
+            lastRungChange = now
+            roomyStreak = 0
+            // dev74: decay, never reset — the old reset to 60 is
+            // what kept the flap loop at full speed forever.
+            rungUpDelay = max(60, rungUpDelay / 2)
+            logLine("rung \(old)->\(barRung) (roomy) head=\(effUp.map { Int($0) } ?? -1)")
+            applyBarRung()
+        }
+        if fromTick, barRung == 0, rungUpDelay > 60,
+           now.timeIntervalSince(lastRungChange) >= 600 {
+            rungUpDelay = 60
+            logLine("rung delay reset after quiet spell")
+        }
+    }
+
+    private func applyBarRung() {
+        // dev74: no visibility change here — the rungs now only
+        // narrow the rings (see updateCodexUI / updateClaudeUI);
+        // the dashboard item stays seated at every rung.
+        rungApplying = true
+        updateCodexUI()
+        updateClaudeUI()
+        rungApplying = false
     }
 
     private func flexSpacer() -> NSView {
@@ -1450,8 +3253,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         return sp
     }
 
-    private func makeItem(image: NSImage, action: Selector) -> NSStatusItem {
+    private func makeItem(image: NSImage, action: Selector, name: String) -> NSStatusItem {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // A stable autosaveName makes macOS persist this item's
+        // menu-bar position by identity. Without it positions are
+        // kept by creation-order index (Item-0/1/2) and the three
+        // items permute whenever creation order shifts between
+        // launches (user report 2026-11-10).
+        item.autosaveName = name
         if let b = item.button {
             b.image = image
             b.title = "--"
@@ -1530,6 +3339,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         guard let vc = pop.contentViewController else { return }
         let stack = (pop === codexPopover) ? codexPanelStack : (pop === sysPopover ? sysPanelStack : claudePanelStack)
         guard let stack = stack else { return }
+        if pop === claudePopover {
+            // dev52: measure the account rows in full, then
+            // everything else with the scroll area counted as 0,
+            // and give the scroll area whatever room the screen
+            // leaves (floor 160 so at least one account shows).
+            let rowsH = measuredHeight(muRowsStack)
+            muScrollCappedHeight = 0
+            let fixedH = 18 + measuredHeight(stack)
+            let screenH = NSScreen.main?.visibleFrame.height ?? 900
+            muScrollCappedHeight = min(rowsH, max(160, screenH - 76 - fixedH))
+            muScrollHeight?.constant = muScrollCappedHeight
+        }
         let w: CGFloat = (pop === sysPopover) ? sysPanelWidth : 274
         let size = NSSize(width: w, height: ceil(18 + measuredHeight(stack)))
         if abs(pop.contentSize.height - size.height) > 1 {
@@ -1545,6 +3366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     /// four section toggles.
     private func measuredHeight(_ v: NSView) -> CGFloat {
         if v.isHidden { return 0 }
+        if v === muScrollView { return muScrollCappedHeight }
         if let s = v as? NSStackView {
             if s.orientation == .horizontal {
                 return s.arrangedSubviews.filter { !$0.isHidden }.map { measuredHeight($0) }.max() ?? 0
@@ -1640,6 +3462,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         pingWeeklyLabel.font = NSFont.systemFont(ofSize: 11.5)
         let pingAutoRow = NSStackView(views: [pingAuto, pingAutoLabel, pingAutoWeekly, pingWeeklyLabel])
         pingAutoRow.orientation = .horizontal; pingAutoRow.spacing = 6; pingAutoRow.alignment = .centerY
+        pingModeSeg.trackingMode = .selectOne
+        pingModeSeg.segmentStyle = .rounded
+        pingModeSeg.segmentCount = 2
+        pingModeSeg.setLabel(L("即时"), forSegment: 0)
+        pingModeSeg.setLabel(L("计划"), forSegment: 1)
+        pingModeSeg.setWidth(64, forSegment: 0)
+        pingModeSeg.setWidth(64, forSegment: 1)
+        pingModeSeg.selectedSegment = UserDefaults.standard.bool(forKey: "qm_ping_planned") ? 1 : 0
+        pingModeSeg.target = self; pingModeSeg.action = #selector(pingModeChanged)
+        let pingModeLabel = NSTextField(labelWithString: L("模式"))
+        pingModeLabel.font = NSFont.systemFont(ofSize: 11.5)
+        pingPlanTotal.font = NSFont.systemFont(ofSize: 11.5)
+        pingPlanTotal.textColor = .secondaryLabelColor
+        let pingModeRow = NSStackView(views: [pingModeLabel, pingModeSeg, flexSpacer(), pingPlanTotal])
+        pingModeRow.orientation = .horizontal; pingModeRow.spacing = 8; pingModeRow.alignment = .centerY
+        pingModeRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
+        for h in 0...23 {
+            let item = NSMenuItem(title: "\(h):00", action: nil, keyEquivalent: "")
+            item.tag = h
+            pingPlanHourPop.menu?.addItem(item)
+        }
+        pingPlanHourPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_ping_plan_start") as? Int ?? 9)
+        pingPlanHourPop.target = self; pingPlanHourPop.action = #selector(pingPlanChanged)
+        for n in 1...4 {
+            let item = NSMenuItem(title: "\(n)", action: nil, keyEquivalent: "")
+            item.tag = n
+            pingPlanWinPop.menu?.addItem(item)
+        }
+        pingPlanWinPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_ping_plan_windows") as? Int ?? 2)
+        pingPlanWinPop.target = self; pingPlanWinPop.action = #selector(pingPlanChanged)
+        let planStartLabel = NSTextField(labelWithString: L("开始"))
+        planStartLabel.font = NSFont.systemFont(ofSize: 11.5)
+        planStartLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let planWinLabel = NSTextField(labelWithString: L("窗口"))
+        planWinLabel.font = NSFont.systemFont(ofSize: 11.5)
+        planWinLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        pingPlanRow.orientation = .horizontal; pingPlanRow.spacing = 6; pingPlanRow.alignment = .centerY
+        pingPlanRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
+        for v in [planStartLabel, pingPlanHourPop, planWinLabel, pingPlanWinPop] as [NSView] {
+            pingPlanRow.addArrangedSubview(v)
+        }
+        applyPlanUI()
         digestHead.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         digestHead.textColor = .secondaryLabelColor
         digestSwitch.target = self; digestSwitch.action = #selector(digestSwitchChanged)
@@ -1661,7 +3525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         pingToggle.target = self; pingToggle.action = #selector(togglePingSection)
         pingBox.orientation = .vertical; pingBox.alignment = .leading; pingBox.spacing = 6
         pingBox.widthAnchor.constraint(equalToConstant: 252).isActive = true
-        for v in [pingTargetRow, pingStatusRow, pingAutoRow, pingHistory] {
+        for v in [pingTargetRow, pingStatusRow, pingAutoRow, pingModeRow, pingPlanRow, pingHistory] {
             pingBox.addArrangedSubview(v)
         }
         applyPingSection()
@@ -1685,14 +3549,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         codexPanelStack = codexPopover.contentViewController?.view.subviews.first as? NSStackView
         codexPopover.behavior = .transient
 
-        for l in [muExtra1, muExtra2] { l.font = NSFont.systemFont(ofSize: 11.5) }
-        muSwap.target = self; muSwap.action = #selector(swapClaudePrimary)
-        muSwap.bezelStyle = .rounded
-        muSwap.font = NSFont.systemFont(ofSize: 12)
-        muOpen1.target = self; muOpen1.action = #selector(openClaudeRow1)
-        muOpen1.bezelStyle = .rounded; muOpen1.font = NSFont.systemFont(ofSize: 12)
-        muOpen2.target = self; muOpen2.action = #selector(openClaudeRow2)
-        muOpen2.bezelStyle = .rounded; muOpen2.font = NSFont.systemFont(ofSize: 12)
+        muRowsStack.orientation = .vertical
+        muRowsStack.alignment = .leading
+        muRowsStack.spacing = 5
+        muScrollView.documentView = muRowsStack
+        muScrollView.drawsBackground = false
+        muScrollView.borderType = .noBorder
+        muScrollView.hasVerticalScroller = true
+        muScrollView.autohidesScrollers = true
+        muScrollView.translatesAutoresizingMaskIntoConstraints = false
+        muScrollView.widthAnchor.constraint(equalToConstant: 252).isActive = true
+        muScrollHeight = muScrollView.heightAnchor.constraint(equalToConstant: 120)
+        muScrollHeight?.isActive = true
+        muRowsStack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            muRowsStack.leadingAnchor.constraint(equalTo: muScrollView.contentView.leadingAnchor),
+            muRowsStack.trailingAnchor.constraint(equalTo: muScrollView.contentView.trailingAnchor),
+            muRowsStack.topAnchor.constraint(equalTo: muScrollView.contentView.topAnchor),
+        ])
+        rebuildClaudeRows()
         muAutoSwitch.target = self; muAutoSwitch.action = #selector(claudeAutoSwitchChanged)
         let muAutoLabel = NSTextField(labelWithString: L("主账号剩余低于 15% 时自动切换"))
         muAutoLabel.font = NSFont.systemFont(ofSize: 11.5)
@@ -1703,17 +3578,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         muAutoLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let muAutoRow = NSStackView(views: [muAutoSwitch, muAutoLabel])
         muAutoRow.orientation = .horizontal; muAutoRow.spacing = 8; muAutoRow.alignment = .centerY
-        muExtra1.lineBreakMode = .byTruncatingTail
-        muExtra2.lineBreakMode = .byTruncatingTail
-        muExtra1.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        muExtra2.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let muOpenRow1 = NSStackView(views: [muExtra1, flexSpacer(), muOpen1])
-        muOpenRow1.orientation = .horizontal; muOpenRow1.spacing = 8; muOpenRow1.alignment = .centerY
-        muOpenRow1.widthAnchor.constraint(equalToConstant: 252).isActive = true
-        let muOpenRow2 = NSStackView(views: [muExtra2, flexSpacer(), muOpen2])
-        muOpenRow2.orientation = .horizontal; muOpenRow2.spacing = 8; muOpenRow2.alignment = .centerY
-        muOpenRow2.widthAnchor.constraint(equalToConstant: 252).isActive = true
-        let muSwapRow = rightRow(muSwap)
         muUpdated.font = NSFont.systemFont(ofSize: 10.5); muUpdated.textColor = .secondaryLabelColor
         muUpdated.lineBreakMode = .byTruncatingTail
         muUpdated.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1725,7 +3589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         muQuit.bezelStyle = .rounded
         claudePopover.contentViewController = panel(
             title: L("Muse 每周额度"),
-            rows: [muRow1, muOpenRow1, separator(), muRow2, muOpenRow2, muSwapRow, separator(), muAutoRow, separator(), makeLangRow(muLangPop)],
+            rows: [muScrollView, separator(), muAutoRow, separator(), makeLangRow(muLangPop)],
             buttons: [muRefresh, muCookie, muQuit], footer: muUpdated)
         claudePanelStack = claudePopover.contentViewController?.view.subviews.first as? NSStackView
         claudePopover.behavior = .transient
@@ -1762,7 +3626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         sparkMem.color = .systemBlue
         sparkEnergy.color = .systemOrange
         var sparkCols: [NSView] = []
-        for (spark, cap) in [(sparkCPU, "CPU"), (sparkMem, L("内存")), (sparkEnergy, L("能耗"))] {
+        for (spark, cap) in [(sparkMem, L("内存")), (sparkCPU, "CPU"), (sparkEnergy, L("能耗"))] {
             spark.translatesAutoresizingMaskIntoConstraints = false
             let kc = spark.widthAnchor.constraint(equalToConstant: 252); kc.isActive = true; sysColW.append(kc)
             spark.heightAnchor.constraint(equalToConstant: 34).isActive = true
@@ -1776,6 +3640,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let sparksRow = NSStackView(views: sparkCols)
         sparksRow.orientation = .horizontal; sparksRow.alignment = .top; sparksRow.spacing = 10
         let cc2 = sparksRow.widthAnchor.constraint(equalToConstant: 776); cc2.isActive = true; sysInnerW.append(cc2)
+        // dev76: network band under the curves row — same grammar as
+        // the columns above (caption over sparkline), two half-width
+        // rate curves for down/up plus one stats line.
+        sparkNetDown.color = .systemTeal
+        sparkNetUp.color = .systemIndigo
+        netCapDown.stringValue = L("下行")
+        netCapUp.stringValue = L("上行")
+        var netCols: [NSView] = []
+        for (spark, cap) in [(sparkNetDown, netCapDown), (sparkNetUp, netCapUp)] {
+            cap.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+            cap.textColor = .secondaryLabelColor
+            cap.lineBreakMode = .byTruncatingTail
+            spark.translatesAutoresizingMaskIntoConstraints = false
+            let kc = spark.widthAnchor.constraint(equalToConstant: 383); kc.isActive = true; sysNetW.append(kc)
+            spark.heightAnchor.constraint(equalToConstant: 34).isActive = true
+            let c = NSStackView(views: [cap, spark])
+            c.orientation = .vertical; c.alignment = .leading; c.spacing = 3
+            netCols.append(c)
+        }
+        let netRow = NSStackView(views: netCols)
+        netRow.orientation = .horizontal; netRow.alignment = .top; netRow.spacing = 10
+        let nc1 = netRow.widthAnchor.constraint(equalToConstant: 776); nc1.isActive = true; sysInnerW.append(nc1)
+        netStats.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        netStats.textColor = .secondaryLabelColor
+        netStats.lineBreakMode = .byTruncatingTail
+        let netBand = NSStackView(views: [netRow, netStats])
+        netBand.orientation = .vertical; netBand.alignment = .leading; netBand.spacing = 3
         let sysSep = NSBox(); sysSep.boxType = .separator
         sysSep.translatesAutoresizingMaskIntoConstraints = false
         let cc3 = sysSep.widthAnchor.constraint(equalToConstant: 776); cc3.isActive = true; sysInnerW.append(cc3)
@@ -1798,7 +3689,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let sysHeadRow = NSStackView(views: [sysTitle, flexSpacer(), sysPinBtn])
         sysHeadRow.orientation = .horizontal; sysHeadRow.alignment = .centerY; sysHeadRow.spacing = 8
         let cc5 = sysHeadRow.widthAnchor.constraint(equalToConstant: 776); cc5.isActive = true; sysInnerW.append(cc5)
-        let sysStack = NSStackView(views: [sysHeadRow, cols, sysSep, sparksRow, sysBtnRow])
+        for ring in [gpuRing, batRing, powRing] {
+            ring.translatesAutoresizingMaskIntoConstraints = false
+            ring.widthAnchor.constraint(equalToConstant: 34).isActive = true
+            ring.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        }
+        gpuTitleL.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        batTitleL.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        powTitleL.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        for l in [gpuSubL, batSubL, powSubL] { l.font = NSFont.systemFont(ofSize: 10.5); l.textColor = .secondaryLabelColor }
+        let gpuLabels = NSStackView(views: [gpuTitleL, gpuSubL])
+        gpuLabels.orientation = .vertical; gpuLabels.alignment = .leading; gpuLabels.spacing = 2
+        let batLabels = NSStackView(views: [batTitleL, batSubL])
+        batLabels.orientation = .vertical; batLabels.alignment = .leading; batLabels.spacing = 2
+        let powLabels = NSStackView(views: [powTitleL, powSubL])
+        powLabels.orientation = .vertical; powLabels.alignment = .leading; powLabels.spacing = 2
+        // One ring group per column below: each group takes a column
+        // width so the three rings sit exactly over the three panels.
+        let gpuGroup = NSStackView(views: [gpuRing, gpuLabels])
+        gpuGroup.orientation = .horizontal; gpuGroup.alignment = .centerY; gpuGroup.spacing = 8
+        let batGroup = NSStackView(views: [batRing, batLabels])
+        batGroup.orientation = .horizontal; batGroup.alignment = .centerY; batGroup.spacing = 8
+        let powGroup = NSStackView(views: [powRing, powLabels])
+        powGroup.orientation = .horizontal; powGroup.alignment = .centerY; powGroup.spacing = 8
+        for g in [gpuGroup, batGroup, powGroup] {
+            let wc = g.widthAnchor.constraint(equalToConstant: 252); wc.isActive = true; sysColW.append(wc)
+        }
+        let headRow = NSStackView(views: [gpuGroup, batGroup, powGroup])
+        headRow.orientation = .horizontal; headRow.alignment = .centerY; headRow.spacing = 10
+        let hw = headRow.widthAnchor.constraint(equalToConstant: 776); hw.isActive = true; sysInnerW.append(hw)
+        let sysStack = NSStackView(views: [sysHeadRow, headRow, cols, sysSep, sparksRow, netBand, sysBtnRow])
         sysStack.orientation = .vertical; sysStack.alignment = .leading; sysStack.spacing = 7
         sysStack.translatesAutoresizingMaskIntoConstraints = false
         let sysView = NSView()
@@ -1871,6 +3791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let inner = sysPanelWidth - 22
         for c in sysInnerW { c.constant = inner }
         for c in sysColW { c.constant = sysColWidth() }
+        for c in sysNetW { c.constant = (sysPanelWidth - 32) / 2 }
         var sz = sysPopover.contentSize
         sz.width = sysPanelWidth
         sysPopover.contentSize = sz
@@ -2099,6 +4020,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         // instead of two columns of placeholder text for four seconds.
     }
 
+    /// dev78: network band data, layout convicted by the dev77
+    /// probe on the real machine (2026-12-01): ifa_data is the
+    /// 32-bit if_data layout — mtu at byte 8, a link-rate field at
+    /// 16, ipackets 20, opackets 28, ibytes 40, obytes 44. The
+    /// 64-bit reads dev76 assumed land on zeroes, hence the all-zero
+    /// panel. Byte counters are UInt32 and wrap at 4 GiB, so deltas
+    /// are modular and totals are extended into UInt64 in-app.
+    /// Sampled only on the panel's existing 4 s tick: no new timer,
+    /// no cost while the panel is closed.
+    private func readNetCounters() -> (inB: UInt32, outB: UInt32, field16: UInt32)? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return nil }
+        defer { freeifaddrs(first) }
+        var best: (inB: UInt32, outB: UInt32, field16: UInt32)?
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let c = cur {
+            let ifa = c.pointee
+            cur = ifa.ifa_next
+            guard let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_LINK),
+                  let data = ifa.ifa_data else { continue }
+            if ifa.ifa_flags & UInt32(bitPattern: IFF_LOOPBACK) != 0 { continue }
+            let name = String(cString: ifa.ifa_name)
+            guard name.hasPrefix("en") else { continue }
+            let f16 = data.load(fromByteOffset: 16, as: UInt32.self)
+            let inB = data.load(fromByteOffset: 40, as: UInt32.self)
+            let outB = data.load(fromByteOffset: 44, as: UInt32.self)
+            if best == nil || UInt64(inB) + UInt64(outB) > UInt64(best!.inB) + UInt64(best!.outB) {
+                best = (inB, outB, f16)
+            }
+        }
+        return best
+    }
+
+    private func sampleNetwork(now: Date) {
+        guard let s = readNetCounters() else { return }
+        if netLinkLogged == false {
+            netLinkLogged = true
+            logLine("netlink field16=\(s.field16) cwMbps=\(CWWiFiClient.shared().interface()?.transmitRate() ?? 0)")
+        }
+        if let p = netPrev {
+            let dt = now.timeIntervalSince(p.time)
+            let dIn32 = s.inB &- p.inB
+            let dOut32 = s.outB &- p.outB
+            netTotalIn += UInt64(dIn32)
+            netTotalOut += UInt64(dOut32)
+            if dt > 0.5 {
+                let dIn = Double(dIn32) / dt
+                let dOut = Double(dOut32) / dt
+                netPeakDown = max(netPeakDown, dIn)
+                netPeakUp = max(netPeakUp, dOut)
+                appendHist(&histNetDown, now, dIn / 1_048_576)
+                appendHist(&histNetUp, now, dOut / 1_048_576)
+                netCapDown.stringValue = L("下行 %@", fmtRate(dIn))
+                netCapUp.stringValue = L("上行 %@", fmtRate(dOut))
+            }
+        } else {
+            netTotalIn = UInt64(s.inB)
+            netTotalOut = UInt64(s.outB)
+        }
+        netPrev = (s.inB, s.outB, now)
+        sparkNetDown.values = histNetDown.map { $0.1 }
+        sparkNetUp.values = histNetUp.map { $0.1 }
+        var parts: [String] = []
+        let cw = wifiLinkRate()
+        let linkBps = cw > 0 ? cw : (s.field16 >= 1_000_000 ? s.field16 : 0)
+        if linkBps > 0 { parts.append(L("链路 %@", fmtLinkRate(linkBps))) }
+        if netPeakDown > 0 || netPeakUp > 0 {
+            parts.append(L("峰值 ↓ %@ ↑ %@", fmtRate(netPeakDown), fmtRate(netPeakUp)))
+        }
+        parts.append(L("累计 ↓ %@ ↑ %@", fmtBytes(netTotalIn), fmtBytes(netTotalOut)))
+        netStats.stringValue = parts.joined(separator: " · ")
+    }
+
+    private func fmtRate(_ bps: Double) -> String {
+        if bps >= 1_048_576 { return String(format: "%.1f MB/s", bps / 1_048_576) }
+        if bps >= 1024 { return String(format: "%.0f KB/s", bps / 1024) }
+        return String(format: "%.0f B/s", bps)
+    }
+
+    /// Wi-Fi interfaces report baudrate 0 in the counter struct;
+    /// the negotiated rate lives in CoreWLAN (no permission needed
+    /// for the rate itself). Returns bits/s, 0 when unavailable.
+    private func wifiLinkRate() -> UInt32 {
+        guard let r = CWWiFiClient.shared().interface()?.transmitRate(), r > 0 else { return 0 }
+        return UInt32(r * 1_000_000)
+    }
+
+    private func fmtLinkRate(_ baud: UInt32) -> String {
+        let mbps = Double(baud) / 1_000_000
+        if mbps >= 1000 { return String(format: "%.1f Gbps", mbps / 1000) }
+        return String(format: "%.0f Mbps", mbps)
+    }
+
     private struct SysGroupAgg { var name: String; var path: String; var foot: UInt64 = 0; var energy: UInt64 = 0; var cpu: UInt64 = 0 }
 
     /// proc_pid_rusage's third argument is the address of the caller's
@@ -2119,7 +4133,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     /// passes into average watts). Processes that refuse rusage (other
     /// users') are skipped; helpers fold into their outermost .app.
     private func takeSysSample() {
+        updateSysHeadline()
         let now = Date()
+        sampleNetwork(now: now)
         var count = proc_listallpids(nil, 0)
         guard count > 0 else { return }
         var pids = [pid_t](repeating: 0, count: Int(count) + 64)
@@ -2178,6 +4194,195 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         renderSys(groups: groups, now: now, pidCount: Int(count), skipped: skipped)
     }
 
+    private func fmtDurMins(_ m: Int) -> String {
+        m >= 60 ? L("%d 小时 %d 分", m / 60, m % 60) : L("%d 分钟", m)
+    }
+
+    /// Whole-machine GPU + battery/power headline rows for the system
+    /// panel. Plain IOKit reads, sampled from takeSysSample — only while
+    /// the panel is open. macOS publishes no per-process GPU accounting
+    /// (Activity Monitor has the same limit), so GPU is machine-wide.
+    /// Tracks the current charge session's start so the panel can show
+    /// elapsed charging time. Called from panel samples and from the
+    /// scheduler's existing 30 s totals tick — no new timers.
+    private func noteChargeState(charging: Bool) {
+        if charging {
+            if UserDefaults.standard.double(forKey: "qm_charge_start") == 0 {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "qm_charge_start")
+            }
+        } else if UserDefaults.standard.double(forKey: "qm_charge_start") != 0 {
+            UserDefaults.standard.removeObject(forKey: "qm_charge_start")
+        }
+    }
+
+    private func readChargeFlag() -> Bool? {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard svc != 0 else { return nil }
+        defer { IOObjectRelease(svc) }
+        guard let v = IORegistryEntryCreateCFProperty(svc, "IsCharging" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber else { return nil }
+        return v.boolValue
+    }
+
+    private func updateSysHeadline() {
+        // GPU ring (machine-wide; macOS publishes no per-process GPU data).
+        var gpuUtil = -1.0
+        var gpuMem: UInt64 = 0
+        var iter: io_iterator_t = 0
+        if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iter) == KERN_SUCCESS {
+            var svc = IOIteratorNext(iter)
+            while svc != 0 {
+                if let cf = IORegistryEntryCreateCFProperty(svc, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] {
+                    if let u = (cf["Device Utilization %"] as? NSNumber)?.doubleValue { gpuUtil = max(gpuUtil, u) }
+                    if let m = (cf["In use system memory"] as? NSNumber)?.uint64Value { gpuMem += m }
+                }
+                IOObjectRelease(svc)
+                svc = IOIteratorNext(iter)
+            }
+            IOObjectRelease(iter)
+        }
+        gpuRing.symbolName = "cpu"
+        if gpuUtil >= 0 {
+            gpuRing.value = gpuUtil / 100
+            gpuRing.color = .systemPurple
+            gpuTitleL.stringValue = String(format: "GPU %.0f%%", gpuUtil)
+            gpuSubL.stringValue = gpuMem > 0 ? L("显存 %@", fmtBytes(gpuMem)) : ""
+        } else {
+            gpuTitleL.stringValue = "GPU"
+            gpuSubL.stringValue = ""
+        }
+
+        // Battery ring + power flow from AppleSmartBattery telemetry.
+        var pct: Double? = nil
+        var charging = false, external = false, full = false
+        var inW: Double? = nil, batW: Double? = nil, sysW: Double? = nil
+        var adapterRatedW: Double? = nil
+        var minsFull: Int? = nil, minsEmpty: Int? = nil
+        let bsvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        if bsvc != 0 {
+            func prop(_ k: String) -> Any? {
+                IORegistryEntryCreateCFProperty(bsvc, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+            }
+            charging = (prop("IsCharging") as? NSNumber)?.boolValue ?? false
+            external = (prop("ExternalConnected") as? NSNumber)?.boolValue ?? false
+            full = (prop("FullyCharged") as? NSNumber)?.boolValue ?? false
+            if let raw = (prop("AppleRawCurrentCapacity") as? NSNumber)?.doubleValue,
+               let mx = (prop("AppleRawMaxCapacity") as? NSNumber)?.doubleValue, mx > 0 { pct = raw / mx * 100 }
+            if let tel = prop("PowerTelemetryData") as? [String: Any] {
+                if let v = (tel["SystemPowerIn"] as? NSNumber)?.doubleValue { inW = v / 1000 }
+                if let v = (tel["BatteryPower"] as? NSNumber)?.doubleValue { batW = v / 1000 }
+                if let v = (tel["SystemLoad"] as? NSNumber)?.doubleValue { sysW = v / 1000 }
+            } else if !powTeleWarned {
+                powTeleWarned = true
+                logLine("pow: PowerTelemetryData missing on this system")
+            }
+            if let ad = prop("AdapterDetails") as? [String: Any], let w = (ad["Watts"] as? NSNumber)?.doubleValue {
+                adapterRatedW = w > 1000 ? w / 1000 : w
+            }
+            if batW == nil, let mv = (prop("Voltage") as? NSNumber)?.doubleValue,
+               let ma = (prop("InstantAmperage") as? NSNumber)?.doubleValue {
+                var w = mv * ma / 1_000_000
+                if !charging { w = -abs(w) }
+                batW = w
+            }
+            func validMins(_ v: Any?) -> Int? {
+                guard let n = (v as? NSNumber)?.intValue, n > 0, n < 1440 else { return nil }
+                return n
+            }
+            minsFull = validMins(prop("AvgTimeToFull")) ?? validMins(prop("TimeRemaining"))
+            minsEmpty = validMins(prop("AvgTimeToEmpty")) ?? validMins(prop("TimeRemaining"))
+            IOObjectRelease(bsvc)
+        }
+        // Override state + percentage with the system's own power-source
+        // feed — the exact values the menu bar battery icon uses. The
+        // raw cell registers above drift from the displayed percentage
+        // and their state flags can lag when the charger is unplugged.
+        if let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+           let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] {
+            for src in list {
+                guard let d = IOPSGetPowerSourceDescription(blob, src)?.takeUnretainedValue() as? NSDictionary,
+                      (d[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType else { continue }
+                if let cc = (d[kIOPSCurrentCapacityKey] as? NSNumber)?.doubleValue,
+                   let mc = (d[kIOPSMaxCapacityKey] as? NSNumber)?.doubleValue, mc > 0 { pct = cc / mc * 100 }
+                external = (d[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
+                charging = (d[kIOPSIsChargingKey] as? NSNumber)?.boolValue ?? charging
+                full = (d[kIOPSIsChargedKey] as? NSNumber)?.boolValue ?? full
+                if let t = (d[kIOPSTimeToFullChargeKey] as? NSNumber)?.intValue, t > 0 { minsFull = t }
+                if let t = (d[kIOPSTimeToEmptyKey] as? NSNumber)?.intValue, t > 0 { minsEmpty = t }
+            }
+        }
+        let atLimit = external && !charging && !full && (batW ?? 0) > -1
+        noteChargeState(charging: charging)
+        var chargeElapsed: Int? = nil
+        if charging {
+            let st0 = UserDefaults.standard.double(forKey: "qm_charge_start")
+            if st0 > 0 { chargeElapsed = Int(Date().timeIntervalSince1970 - st0) / 60 }
+        }
+        if let p = pct {
+            batRing.value = p / 100
+            batRing.color = p <= 15 ? .systemRed : (p <= 30 ? .systemOrange : .systemMint)
+        }
+        batRing.symbolName = charging ? "battery.100.bolt" : "battery.100percent"
+        batRing.bolt = false
+        var title = pct.map { String(format: "%.0f%%", $0) } ?? "\u{2014}"
+        if full { title += " · " + L("已充满") }
+        else if charging { title += " · " + L("充电中") }
+        else if atLimit { title += " · " + L("已达目标电量") }
+        else if external { title += " · " + L("已接电源") }
+        batTitleL.stringValue = title
+        var flowNums: [String] = []
+        if external {
+            if let sw = sysW ?? (inW != nil && batW != nil ? max(inW! - batW!, 0) : nil) {
+                flowNums.append(L("系统") + String(format: " %.0f W", sw))
+            }
+            if let b = batW { flowNums.append(L("电池") + String(format: " %+.0f W", b)) }
+        }
+        // Battery sub-line: current draw + how long it can sustain.
+        var batNums: [String] = []
+        if external {
+            if let sw = sysW ?? (inW != nil && batW != nil ? max(inW! - batW!, 0) : nil) {
+                batNums.append(L("耗电") + String(format: " %.0f W", sw))
+            }
+        } else {
+            if let b = batW { batNums.append(L("耗电") + String(format: " %.0f W", abs(b))) }
+            if let t = minsEmpty { batNums.append(L("约剩 %@", fmtDurMins(t))) }
+        }
+        batSubL.stringValue = batNums.joined(separator: " · ")
+
+        // Power ring: full circle is the adapter's rated watts (or the
+        // current input when the rating is unknown). Light arc = system
+        // draw, dark arc = power flowing into the battery; the two add
+        // up to what the charger is actually delivering.
+        powRing.symbolName = "powerplug.fill"
+        if external, let i = inW, i > 0 {
+            let scale = max(adapterRatedW ?? 0, i)
+            let sw = sysW ?? max(i - (batW ?? 0), 0)
+            powRing.value = min(sw, i) / scale
+            powRing.color = NSColor.systemBlue.withAlphaComponent(0.45)
+            powRing.value2 = batW != nil ? max(batW!, 0) / scale : 0
+            powRing.color2 = .systemGreen
+            powRing.symbolDim = false
+            var ptitle = L("输入 %.0f W", i)
+            if full { ptitle += " · " + L("已充满") }
+            else if atLimit { ptitle += " · " + L("已达目标电量") }
+            else if charging, let t = minsFull { ptitle += " · " + L("约 %@ 充满", fmtDurMins(t)) }
+            if charging, let e = chargeElapsed, e >= 1 { ptitle += " · " + L("已充 %@", fmtDurMins(e)) }
+            powTitleL.stringValue = ptitle
+            powSubL.stringValue = flowNums.joined(separator: " · ")
+        } else if let b = batW, b < 0 {
+            powRing.value = abs(b) / 100
+            powRing.color = NSColor.systemOrange.blended(withFraction: 0.22, of: .systemRed) ?? .systemOrange
+            powRing.value2 = 0
+            powRing.symbolDim = true
+            powTitleL.stringValue = L("放电 %.0f W", abs(b))
+            powSubL.stringValue = ""
+        } else {
+            powRing.value = 0
+            powRing.value2 = 0
+            powTitleL.stringValue = L("功率")
+            powSubL.stringValue = ""
+        }
+    }
+
     private func renderSys(groups: [String: SysGroupAgg], now: Date, pidCount: Int, skipped: Int) {
         let mem = Array(groups.values.sorted { $0.foot > $1.foot }.prefix(5))
         let memTotal = max(groups.values.reduce(0) { $0 + $1.foot }, 1)
@@ -2185,10 +4390,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let memTopShare = ramBytes > 0 ? Double(mem.reduce(0) { $0 + $1.foot }) / ramBytes : 0
         stripMem.segments = [(memTopShare, NSColor.systemBlue),
                              (max(sysMemUsedFrac01 - memTopShare, 0), NSColor.systemBlue.withAlphaComponent(0.3))]
-        fillSysBox(sysMemBox, rows: mem.map { g in
+        var memRows: [SysRowData] = mem.map { g in
             (icon: sysIcon(g.path), name: g.name, value: fmtBytes(g.foot),
              frac: Double(g.foot) / Double(memTotal), color: NSColor.systemBlue)
-        })
+        }
+        // dev57: close the books. The lists only cover processes
+        // macOS lets us read; the gap between the five listed apps
+        // and the whole-machine used figure (kernel, system
+        // processes, the unlisted tail) shows as one computed row
+        // instead of silently missing. Same accounting the strip
+        // above already draws as its light segment.
+        let memUsedBytes = sysMemUsedFrac01 * ramBytes
+        let memRest = memUsedBytes - Double(mem.reduce(0) { $0 + $1.foot })
+        if memUsedBytes > 0, memRest > 0 {
+            memRows.append((icon: nil, name: L("系统及其他"), value: fmtBytes(UInt64(memRest)),
+                            frac: memRest / memUsedBytes,
+                            color: NSColor.systemBlue.withAlphaComponent(0.45)))
+        }
+        fillSysBox(sysMemBox, rows: memRows)
         var watts: [(SysGroupAgg, Double)] = []
         for (key, g) in groups {
             guard let prev = sysPrevGroups[key] else { continue }
@@ -2243,9 +4462,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             let cpuTopShare = topCPU.reduce(0) { $0 + $1.1 } / cap
             stripCPU.segments = [(cpuTopShare, NSColor.systemGreen),
                                  (max(sysTotCPUFrac01 - cpuTopShare, 0), NSColor.systemGreen.withAlphaComponent(0.3))]
-            fillSysBox(sysCPUBox, rows: topCPU.map { (g, p) in
+            var cpuRows: [SysRowData] = topCPU.map { (g, p) in
                 (icon: sysIcon(g.path), name: g.name, value: fmtPct(p), frac: min(p / cap, 1), color: NSColor.systemGreen)
-            })
+            }
+            // dev57: the CPU twin of the memory closing row —
+            // whole-machine load (host ticks, kernel included)
+            // minus the five listed apps.
+            let cpuRest = sysTotCPUFrac01 * cap - topCPU.reduce(0) { $0 + $1.1 }
+            if cpuRest >= 0.5 {
+                cpuRows.append((icon: nil, name: L("系统及其他"), value: fmtPct(cpuRest),
+                                frac: min(cpuRest / cap, 1),
+                                color: NSColor.systemGreen.withAlphaComponent(0.45)))
+            }
+            fillSysBox(sysCPUBox, rows: cpuRows)
         }
         if !sysPrevGroups.isEmpty {
             appendHist(&histEnergy, now, watts.reduce(0) { $0 + $1.1 })
@@ -2379,7 +4608,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &plen, nil, 0)
         let page = Double(getpagesize())
         let gb = 1_073_741_824.0
-        let used = mrc == KERN_SUCCESS ? Double(stats.active_count + stats.wire_count) * page / gb : 0
+        // Activity Monitor caliber: total minus truly-free, file cache
+        // and purgeable pages. (active+wired alone under-reads badly and
+        // barely moves, which made the caption look frozen.)
+        let used = mrc == KERN_SUCCESS ? max(Double(totalBytes) - Double(stats.free_count + stats.external_page_count + stats.purgeable_count) * page, 0) / gb : 0
         let free = mrc == KERN_SUCCESS ? Double(stats.free_count) * page / gb : 0
         return (cpuPct, used, Double(totalBytes) / gb, free, pressure)
     }
@@ -2389,6 +4621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     /// the curves cost no extra wakeups; only totals are recorded in
     /// the background, per-app data stays panel-only.
     private func recordTotals(now: Date) {
+        if let c = readChargeFlag() { noteChargeState(charging: c) }
         let t = computeTotals()
         if let c = t.cpuPct { appendHist(&histCPU, now, c) }
         sysTotCPUFrac01 = (t.cpuPct ?? 0) / 100
@@ -2471,21 +4704,128 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { NSApp.terminate(nil) }
     }
 
+    /// Automatic-mode recovery, called by a Muse client whose
+    /// fetch just died of an auth failure. Reports true only when
+    /// the stored cookie actually changed, so the client retries
+    /// solely when there is something new to try.
+    func healClaudeCookie(slot: Int, done: @escaping (Bool) -> Void) {
+        switch claudeCookieMode(slot) {
+        case "auto":
+            importClaudeCookieFromChrome(slot: slot, profileDir: nil) { changed, _ in done(changed) }
+        case "web":
+            let before = claudeAccountID(at: slot).map { UserDefaults.standard.string(forKey: claudeCookieKey($0)) ?? "" }
+            harvestWebCookie(slot: slot) { found in
+                let after = claudeAccountID(at: slot).map { UserDefaults.standard.string(forKey: claudeCookieKey($0)) ?? "" }
+                done(found && before != after)
+            }
+        default:
+            done(false)
+        }
+    }
+
+    /// Shared by the self-heal and Settings' "refresh now": imports
+    /// the account's current muse.ai cookies from its Chrome
+    /// profile on a background queue, writes the same defaults key
+    /// manual paste uses, logs the outcome (never the cookie), and
+    /// reports (changed, user-facing message).
+    func importClaudeCookieFromChrome(slot: Int, profileDir: String?,
+                                       completion: @escaping (Bool, String) -> Void) {
+        ChromeImport.runSelfTestIfNeeded()
+        let profile = profileDir ?? claudeChromeProfile(slot) ?? ChromeImport.profiles().first?.dir
+        guard let profile else {
+            logLine("Muse[\(slot + 1)] chrome import: no profile")
+            completion(false, L("未找到 Chrome 配置"))
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let result = ChromeImport.importHeader(profileDir: profile)
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let header):
+                    guard let aid = claudeAccountID(at: slot) else { completion(false, L("未找到 Chrome 配置")); return }
+                    let key = claudeCookieKey(aid)
+                    let changed = UserDefaults.standard.string(forKey: key) != header
+                    if changed {
+                        UserDefaults.standard.set(header, forKey: key)
+                    }
+                    logLine("Muse[\(slot + 1)] chrome import ok profile=\(profile) changed=\(changed)")
+                    completion(changed, changed ? L("已从 Chrome 刷新") : L("Chrome 里的 Cookie 没有变化"))
+                case .failure(let e):
+                    logLine("Muse[\(slot + 1)] chrome import failed profile=\(profile): \(e)")
+                    completion(false, e.userText)
+                }
+            }
+        }
+    }
+
+    /// dev43: append a fresh account. It defaults to the
+    /// web-window sign-in source, so no Chrome profile and no
+    /// pasted cookie are needed; it gets its own web-store UUID,
+    /// so its window can never see another account's session.
+    private func addClaudeAccount() {
+        var list = claudeAccounts()
+        let id = "a" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
+        list.append(QMClaudeAccount(id: id, storeID: UUID().uuidString))
+        saveClaudeAccounts(list)
+        UserDefaults.standard.set("web", forKey: "qm_cookie_mode_" + id)
+        logLine("account added: \(id) (total \(list.count))")
+        rebuildClaudeClients()
+        rebuildClaudeRows()
+        updateClaudeUI()
+        fetchClaude()
+    }
+
+    /// dev43: remove an account and its per-account settings. The
+    /// roster always keeps at least one account.
+    private func deleteClaudeAccount(at index: Int) {
+        var list = claudeAccounts()
+        guard list.count > 1, list.indices.contains(index) else { return }
+        if webWCs[index] != nil { webWCs[index]?.close(); webWCs[index] = nil; webStamps[index] = nil }
+        let removed = list.remove(at: index)
+        saveClaudeAccounts(list)
+        let d = UserDefaults.standard
+        for prefix in ["qm_cookie_", "qm_cookie_mode_", "qm_chrome_profile_", "qm_claude_name_", "qm_claude_surface_", "qm_claude_links_"] {
+            d.removeObject(forKey: prefix + removed.id)
+        }
+        if let uuid = UUID(uuidString: removed.storeID) {
+            WKWebsiteDataStore.remove(forIdentifier: uuid) { _ in }
+        }
+        logLine("account deleted: \(removed.id) (total \(list.count))")
+        rebuildClaudeClients()
+        rebuildClaudeRows()
+        updateClaudeUI()
+        fetchClaude()
+    }
+
     @objc private func openCookieWindow() {
         claudePopover.performClose(nil)
         let wc = CookieWindowController()
-        wc.onSave = { [weak self] c1, c2, n1, n2 in
-            if !c1.isEmpty { UserDefaults.standard.set(c1, forKey: kCookieKey) }
-            if !c2.isEmpty { UserDefaults.standard.set(c2, forKey: kCookie2Key) }
-            UserDefaults.standard.set(n1, forKey: "qm_claude_name1")
-            UserDefaults.standard.set(n2, forKey: "qm_claude_name2")
-            UserDefaults.standard.removeObject(forKey: kActionKey)
+        wc.onSave = { [weak self] entries in
+            for (i, e) in entries.enumerated() {
+                guard let id = claudeAccountID(at: i) else { continue }
+                if !e.cookie.isEmpty { UserDefaults.standard.set(e.cookie, forKey: claudeCookieKey(id)) }
+                UserDefaults.standard.set(e.name, forKey: "qm_claude_name_" + id)
+            }
             logLine("cookie updated by user")
-            self?.lastClaudeFetch = [.distantPast, .distantPast]
+            self?.lastClaudeFetch = [Date](repeating: .distantPast, count: claudeAccounts().count)
             self?.fetchClaude()
         }
+        wc.onAddAccount = { [weak self] in self?.addClaudeAccount() }
+        wc.onDeleteAccount = { [weak self] idx in self?.deleteClaudeAccount(at: idx) }
+        wc.onOpenWebWindow = { [weak self] idx in self?.showWebWindow(idx) }
+        wc.onReopenSettings = { [weak self] in self?.openCookieWindow() }
         wc.onLanguage = { [weak self] code in self?.setLanguageAndRelaunch(code) }
-        wc.onPrefsChanged = { [weak self] in self?.updateCodexUI(); self?.updateClaudeUI() }
+        wc.onChromeRefresh = { [weak self] slot, profile, report in
+            guard let self else { report(L("读取 Chrome 配置失败")); return }
+            self.importClaudeCookieFromChrome(slot: slot, profileDir: profile) { changed, msg in
+                if changed {
+                    self.lastClaudeFetch = [Date](repeating: .distantPast, count: claudeAccounts().count)
+                    self.fetchClaude()
+                }
+                report(msg)
+            }
+        }
+        wc.onPrefsChanged = { [weak self] in self?.updateCodexUI(); self?.updateClaudeUI(); self?.evaluateBarRung(); self?.updateExtBrightWatcher() }
         cookieWC = wc
         NSApp.activate(ignoringOtherApps: true)
         wc.showWindow(nil)
@@ -2510,14 +4850,420 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         sysItem.button?.toolTip = L("额度环静息：内存 %1$@%2$@", fmtBytes(ru6.ri_phys_footprint), cpuText)
     }
 
+    // Brightness follow (dev59 offset -> dev64 anchor + gate):
+    // the two panels' comfortable levels differ (probe: built-in
+    // 0.063 vs external 0.520 at the same moment), so the external
+    // follows through an ANCHOR pair instead of a constant offset
+    // (see extBrightMap), and a change only earns a follow after
+    // it proves it is staying (see evaluateExtBrightAdoption).
+    // The anchor is captured when the switch is turned on
+    // (settings sets the recapture flag) and re-anchored whenever
+    // the external's value moves without us -- the user dragged
+    // its slider, which becomes the new anchor. Rides the existing
+    // 30s tick (plus wake / unlock). Lid closed -> built-in leaves
+    // the online list -> hands off. Failures are silent.
+    private var extBrightLastWritten: [CGDirectDisplayID: Float] = [:]
+    private var extBrightAdoptedSrc: Float?
+    private var extBrightPendingSrc: Float?
+    private var extBrightPendingSince: Date?
+    private var extBrightPendingExtreme: Float = 0
+    private var extBrightPendingWindow: TimeInterval = 3.5
+    private var extBrightLastAdoptAt: Date?
+    private var extBrightLastAdoptDir: Float = 0
+    private var extBrightProvisional = false
+    private func syncExternalBrightness() {
+        let d = UserDefaults.standard
+        guard d.bool(forKey: "qm_ext_bright_follow") else { return }
+        guard let builtin = DispBright.builtinID(), let src = DispBright.get(builtin) else { return }
+        let exts = DispBright.externalIDs()
+        guard let firstExt = exts.first else { return }
+        if d.bool(forKey: "qm_ext_bright_recapture") || d.object(forKey: "qm_ext_bright_anchor_src") == nil {
+            let recapture = d.bool(forKey: "qm_ext_bright_recapture")
+            d.set(false, forKey: "qm_ext_bright_recapture")
+            if let cur = DispBright.get(firstExt) {
+                var aExt = cur
+                if !recapture, d.object(forKey: "qm_ext_bright_offset") != nil {
+                    // Convert the dev59 offset: freeze the pair the
+                    // user has been living with as the anchor.
+                    aExt = min(max(src + Float(d.double(forKey: "qm_ext_bright_offset")), 0.05), 1.0)
+                }
+                d.set(Double(src), forKey: "qm_ext_bright_anchor_src")
+                d.set(Double(aExt), forKey: "qm_ext_bright_anchor_ext")
+                extBrightLastWritten[firstExt] = cur
+                extBrightAdoptedSrc = src
+                extBrightPendingSrc = nil; extBrightPendingSince = nil
+                extBrightProvisional = false
+                logLine("extbright anchor: builtin=\(String(format: "%.3f", src)) ext=\(String(format: "%.3f", aExt))\(recapture ? " (captured)" : " (from offset)")")
+            }
+        }
+        guard d.object(forKey: "qm_ext_bright_anchor_src") != nil else { return }
+        var aSrc = Float(d.double(forKey: "qm_ext_bright_anchor_src"))
+        var aExt = Float(d.double(forKey: "qm_ext_bright_anchor_ext"))
+        let effSrc = evaluateExtBrightAdoption(src: src)
+        let target = extBrightMap(effSrc, anchorSrc: aSrc, anchorExt: aExt)
+        for ext in exts {
+            guard let cur = DispBright.get(ext) else { continue }
+            if let last = extBrightLastWritten[ext], abs(cur - last) > 0.02 {
+                d.set(Double(src), forKey: "qm_ext_bright_anchor_src")
+                d.set(Double(cur), forKey: "qm_ext_bright_anchor_ext")
+                aSrc = src; aExt = cur
+                extBrightLastWritten[ext] = cur
+                extBrightRawTarget[ext] = nil
+                extBrightSmooth[ext] = nil
+                extBrightAdoptedSrc = src
+                extBrightPendingSrc = nil; extBrightPendingSince = nil
+                extBrightProvisional = false
+                logLine("extbright reanchor: anchor builtin=\(String(format: "%.3f", src)) ext=\(String(format: "%.3f", cur)) (ext dragged)")
+                continue
+            }
+            if extBrightRawTarget[ext] == nil && abs(target - cur) < 0.01 { continue }
+            // Hand the raw target to the animator (dev63): it
+            // low-passes the target into a continuous trajectory
+            // and walks the panel along it -- see extBrightAnimTick.
+            if let prev = extBrightRawTarget[ext] {
+                if abs(prev - target) >= 0.01 {
+                    logLine("extbright follow: builtin=\(String(format: "%.3f", effSrc)) anchor=\(String(format: "%.3f", aExt)) ext ->\(String(format: "%.3f", target)) (smooth)")
+                }
+            } else {
+                logLine("extbright follow: builtin=\(String(format: "%.3f", effSrc)) anchor=\(String(format: "%.3f", aExt)) ext \(String(format: "%.3f", cur))->\(String(format: "%.3f", target)) (smooth)")
+                if extBrightSmooth[ext] == nil { extBrightSmooth[ext] = cur }
+                if abs(target - cur) >= 0.03 { showExtBrightBar(value: cur, display: ext) }
+            }
+            extBrightRawTarget[ext] = target
+            startExtBrightAnim()
+        }
+    }
+
+    // Follow-worthiness gate (dev64, user's ask): most daily
+    // brightness changes are transients -- a hand shadowing the
+    // sensor, a value that swings out and comes straight back
+    // (2026-11-18 logs: 1.000->0.717->1.000 in 3 s). Judge by
+    // shape, not source: a change must leave a 0.03 deadband AND
+    // stay out for a confirmation window before the panel follows.
+    // Big jumps (>= 0.15) confirm in 1.5 s; movement continuing in
+    // the direction of the last adoption confirms in 1 s; anything
+    // that returns inside the deadband first is logged as a
+    // transient and dropped. Returns the source value to aim from.
+    private func evaluateExtBrightAdoption(src: Float) -> Float {
+        guard let adopted = extBrightAdoptedSrc else {
+            extBrightAdoptedSrc = src
+            return src
+        }
+        let delta = src - adopted
+        if abs(delta) < 0.03 {
+            if extBrightPendingSrc != nil, let since = extBrightPendingSince {
+                let held = Date().timeIntervalSince(since)
+                if abs(extBrightPendingExtreme - adopted) >= 0.05 && held >= 0.5 {
+                    logLine("extbright transient ignored: builtin \(String(format: "%.3f", adopted))->\(String(format: "%.3f", extBrightPendingExtreme)) for \(String(format: "%.1f", held))s")
+                }
+                extBrightPendingSrc = nil; extBrightPendingSince = nil
+                extBrightProvisional = false
+            }
+            return adopted
+        }
+        guard let since = extBrightPendingSince else {
+            extBrightPendingSrc = src
+            extBrightPendingSince = Date()
+            extBrightPendingExtreme = src
+            var window = 3.5
+            if abs(delta) >= 0.15 { window = 1.5 }
+            else if let at = extBrightLastAdoptAt, Date().timeIntervalSince(at) < 10, extBrightLastAdoptDir != 0, (delta > 0) == (extBrightLastAdoptDir > 0) { window = 1.0 }
+            extBrightPendingWindow = window
+            return adopted
+        }
+        if abs(src - adopted) > abs(extBrightPendingExtreme - adopted) { extBrightPendingExtreme = src }
+        let held = Date().timeIntervalSince(since)
+        if held >= extBrightPendingWindow {
+            extBrightAdoptedSrc = src
+            extBrightLastAdoptAt = Date()
+            extBrightLastAdoptDir = delta
+            extBrightPendingSrc = nil; extBrightPendingSince = nil
+            extBrightProvisional = false
+            logLine("extbright adopt: builtin \(String(format: "%.3f", adopted))->\(String(format: "%.3f", src)) (held \(String(format: "%.1f", held))s)")
+            return src
+        }
+        // Provisional follow (dev65): once a candidate has held
+        // 1.2 s, aim from it without committing -- a deliberate
+        // adjustment gets a visible answer in ~1.2 s instead of
+        // sitting out the whole confirmation window. If the
+        // candidate cancels, the next pass aims from the adopted
+        // value again and the panel glides home, so a transient
+        // becomes a shallow sag instead of a full round trip.
+        if held >= 1.2 {
+            if !extBrightProvisional {
+                extBrightProvisional = true
+                logLine("extbright provisional: builtin \(String(format: "%.3f", adopted))->\(String(format: "%.3f", src))")
+            }
+            return src
+        }
+        return adopted
+    }
+
+    // Anchor-segment mapping (dev64): the anchor pair maps to
+    // itself; above it, the built-in's remaining range stretches
+    // over the external's remaining range up to 1.0, below it down
+    // to the 0.05 floor. A constant offset (dev59) clamped at the
+    // top and left a dead zone -- with offset +0.081, built-in
+    // 0.92-1.00 all pinned the external at 1.0. Segments keep every
+    // part of the range alive. Slopes clamp to [0.2, 3] so a
+    // degenerate anchor can't make the follow hair-trigger or
+    // inert.
+    private func extBrightMap(_ src: Float, anchorSrc: Float, anchorExt: Float) -> Float {
+        let lo: Float = 0.05, hi: Float = 1.0
+        func slope(_ num: Float, _ den: Float) -> Float {
+            den > 0.01 ? min(max(num / den, 0.2), 3.0) : 1.0
+        }
+        if src >= anchorSrc {
+            return min(max(anchorExt + (src - anchorSrc) * slope(hi - anchorExt, 1.0 - anchorSrc), lo), hi)
+        }
+        return min(max(anchorExt - (anchorSrc - src) * slope(anchorExt - lo, anchorSrc), lo), hi)
+    }
+
+    // Animator (dev63): the follow logic above only names a RAW
+    // target, and the built-in's reported value is itself a
+    // staircase (~0.024 steps), so dev62's walk -- reach the step,
+    // wait, walk again -- still read as steps. Here the raw target
+    // is low-passed into a continuous trajectory (exponential
+    // approach, tau ~0.9 s; tau ~0.35 s when the gap is large,
+    // i.e. a deliberate slider jump rather than ambient drift),
+    // and the panel is walked along that trajectory every 40 ms
+    // with steps capped at 1% of the current value -- under the
+    // perceptual threshold the ramp probes validated (0.002-0.003
+    // steps read back exactly; the value channel has no quantum
+    // wall). The timer exists only while a walk is in flight.
+    // Brightness bar (dev65): hangs under the quota rings for the
+    // duration of a follow walk and fades 1.2 s after it settles.
+    // Created lazily on first use; hidden panels cost nothing.
+    private var extBrightBarPanel: NSPanel?
+    private var extBrightBarView: BrightBarView?
+    private var extBrightBarHideWork: DispatchWorkItem?
+
+    private func showExtBrightBar(value: Float, display: CGDirectDisplayID) {
+        extBrightBarHideWork?.cancel(); extBrightBarHideWork = nil
+        if extBrightBarPanel == nil {
+            let cardFrame = NSRect(x: 0, y: 0, width: 300, height: 64)
+            let card = NSVisualEffectView(frame: cardFrame)
+            card.material = .popover
+            card.blendingMode = .behindWindow
+            card.state = .active
+            card.appearance = NSAppearance(named: .darkAqua)
+            card.wantsLayer = true
+            card.layer?.cornerRadius = 20
+            card.layer?.cornerCurve = .continuous
+            card.layer?.masksToBounds = true
+            card.layer?.borderWidth = 1
+            card.layer?.borderColor = NSColor.white.withAlphaComponent(0.45).cgColor
+            // Calibrated lift (dev70): the native CC material is
+            // nearly bare wallpaper (sampled (74,111,168) against
+            // wallpaper (83,115,167)); every public dark material
+            // tints far heavier (popover measured (50,76,119)).
+            // This translucent blue layer over the frost restores
+            // the missing bleed-through brightness/saturation.
+            let lift = NSView(frame: cardFrame)
+            lift.wantsLayer = true
+            lift.layer?.backgroundColor = NSColor(srgbRed: 103.0 / 255, green: 154.0 / 255, blue: 228.0 / 255, alpha: 0.45).cgColor
+            lift.layer?.cornerRadius = 20
+            lift.layer?.cornerCurve = .continuous
+            lift.layer?.masksToBounds = true
+            card.addSubview(lift)
+            let view = BrightBarView(frame: cardFrame)
+            view.title = L("显示器")
+            view.autoresizingMask = [.width, .height]
+            card.addSubview(view)
+            let panel = NSPanel(contentRect: cardFrame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.contentView = card
+            panel.isFloatingPanel = true
+            panel.level = .statusBar
+            panel.backgroundColor = .clear
+            panel.isOpaque = false
+            panel.hasShadow = true
+            panel.ignoresMouseEvents = true
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            panel.isReleasedWhenClosed = false
+            extBrightBarPanel = panel
+            extBrightBarView = view
+        }
+        guard let panel = extBrightBarPanel else { return }
+        extBrightBarView?.value = value
+        let anchorWin = [claudeItem, codexItem, sysItem].compactMap { $0?.button?.window }.first
+        if let win = anchorWin, let screen = win.screen {
+            let f = win.frame
+            var x = f.midX - panel.frame.width / 2
+            x = max(screen.visibleFrame.minX + 4, min(x, screen.visibleFrame.maxX - panel.frame.width - 4))
+            panel.setFrameOrigin(NSPoint(x: x, y: f.minY - panel.frame.height - 4))
+        }
+        if !panel.isVisible {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.2
+                panel.animator().alphaValue = 1
+            }
+        }
+    }
+
+    private func updateExtBrightBar(_ v: Float) {
+        if extBrightBarPanel?.isVisible == true { extBrightBarView?.value = v }
+    }
+
+    private func scheduleExtBrightBarHide() {
+        extBrightBarHideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let panel = self.extBrightBarPanel, panel.isVisible else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.25
+                panel.animator().alphaValue = 0
+            }, completionHandler: { panel.orderOut(nil) })
+        }
+        extBrightBarHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    private func hideExtBrightBarNow() {
+        extBrightBarHideWork?.cancel(); extBrightBarHideWork = nil
+        extBrightBarPanel?.orderOut(nil)
+    }
+
+    private func startExtBrightAnim() {
+        if extBrightAnimTimer != nil { return }
+        let t = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in self?.extBrightAnimTick() }
+        t.tolerance = 0.01
+        extBrightAnimTimer = t
+    }
+
+    private func stopExtBrightAnim() {
+        extBrightAnimTimer?.invalidate()
+        extBrightAnimTimer = nil
+        extBrightRawTarget.removeAll()
+        extBrightSmooth.removeAll()
+        scheduleExtBrightBarHide()
+    }
+
+    private func extBrightAnimTick() {
+        if extBrightRawTarget.isEmpty { stopExtBrightAnim(); return }
+        for (ext, raw) in Array(extBrightRawTarget) {
+            guard let cur = DispBright.get(ext) else {
+                extBrightRawTarget[ext] = nil; extBrightSmooth[ext] = nil; continue
+            }
+            // A hand on the panel's own slider wins: if it no
+            // longer sits where our last step put it, abandon the
+            // walk; the next sync pass re-anchors the offset.
+            if let last = extBrightLastWritten[ext], abs(cur - last) > 0.02 {
+                extBrightRawTarget[ext] = nil; extBrightSmooth[ext] = nil
+                continue
+            }
+            var sm = extBrightSmooth[ext] ?? cur
+            let gap = raw - sm
+            // alpha = 1 - exp(-dt/tau) at dt = 0.04 s: 0.0435 for
+            // tau 0.9 s (ambient), 0.108 for tau 0.35 s (big jump)
+            sm += gap * (abs(gap) > 0.15 ? 0.108 : 0.0435)
+            extBrightSmooth[ext] = sm
+            let delta = sm - cur
+            if abs(raw - cur) < 0.004 && abs(delta) < 0.004 {
+                // Settled: land exactly on the raw target so the
+                // panel never sits a rounding error away from it.
+                if cur != raw && DispBright.set(ext, raw) { extBrightLastWritten[ext] = raw; updateExtBrightBar(raw) }
+                extBrightRawTarget[ext] = nil; extBrightSmooth[ext] = nil
+            } else if abs(delta) > 0.0009 {
+                let cap = max(0.002, cur * 0.01)
+                let next = cur + max(-cap, min(cap, delta))
+                if DispBright.set(ext, next) { extBrightLastWritten[ext] = next; updateExtBrightBar(next) }
+            }
+        }
+        if extBrightRawTarget.isEmpty { stopExtBrightAnim() }
+    }
+
+    // Adaptive watcher (dev60, user's design): macOS publishes no
+    // brightness-change notification, so a cheap sentry approximates
+    // one. Idle: read the built-in value every 2 s and compare.
+    // Auto-brightness moves as a smooth ramp, so any movement flips
+    // the sentry into chase mode (0.25 s reads, syncing along the
+    // ramp); ~1 s of stillness drops it back to idle. The timer
+    // exists only while the follow switch is on.
+    private var extBrightTimer: Timer?
+    private var extBrightChasing = false
+    private var extBrightLastSrc: Float?
+    private var extBrightStillTicks = 0
+    private var extBrightAnimTimer: Timer?
+    private var extBrightRawTarget: [CGDirectDisplayID: Float] = [:]
+    private var extBrightSmooth: [CGDirectDisplayID: Float] = [:]
+
+    private func updateExtBrightWatcher() {
+        let on = UserDefaults.standard.bool(forKey: "qm_ext_bright_follow")
+        if on, extBrightTimer == nil {
+            extBrightChasing = false
+            extBrightLastSrc = nil
+            extBrightStillTicks = 0
+            setExtBrightTimer(2.0)
+            logLine("extbright watcher on (idle 2s)")
+        } else if !on {
+            stopExtBrightAnim()
+            hideExtBrightBarNow()
+            extBrightAdoptedSrc = nil
+            extBrightPendingSrc = nil; extBrightPendingSince = nil
+            extBrightProvisional = false
+            if extBrightTimer != nil {
+                extBrightTimer?.invalidate()
+                extBrightTimer = nil
+                extBrightChasing = false
+                logLine("extbright watcher off")
+            }
+        }
+    }
+
+    private func setExtBrightTimer(_ interval: TimeInterval) {
+        extBrightTimer?.invalidate()
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in self?.extBrightWatchTick() }
+        t.tolerance = interval * 0.25
+        extBrightTimer = t
+    }
+
+    private func extBrightWatchTick() {
+        guard UserDefaults.standard.bool(forKey: "qm_ext_bright_follow"),
+              let builtin = DispBright.builtinID(), let src = DispBright.get(builtin) else { return }
+        let moved = extBrightLastSrc.map { abs(src - $0) >= 0.001 } ?? false
+        if extBrightChasing {
+            if moved || extBrightPendingSrc != nil {
+                extBrightStillTicks = 0
+                syncExternalBrightness()
+            } else {
+                extBrightStillTicks += 1
+                if extBrightStillTicks >= 4 {
+                    extBrightChasing = false
+                    extBrightStillTicks = 0
+                    syncExternalBrightness()
+                    setExtBrightTimer(2.0)
+                    logLine("extbright chase end (settled at \(String(format: "%.3f", src)))")
+                }
+            }
+        } else if moved {
+            extBrightChasing = true
+            extBrightStillTicks = 0
+            setExtBrightTimer(0.25)
+            logLine("extbright chase start (builtin \(String(format: "%.3f", extBrightLastSrc ?? src))->\(String(format: "%.3f", src)))")
+            syncExternalBrightness()
+        }
+        extBrightLastSrc = src
+    }
+
     private func schedulerTick() {
         let now = Date()
+        // Re-measure menu-bar space on the existing 30s tick: a
+        // user drag (or another app's icon) can evict an item while
+        // no fetch or hover is happening to notice it.
+        evaluateBarRung(fromTick: true)
+        updateExtBrightWatcher()
+        syncExternalBrightness()
         recordTotals(now: now)
         updateSelfIdle(now: now)
-        let museDue = (0...1).contains { hasCookie($0) && now.timeIntervalSince(lastClaudeFetch[$0]) >= 1800 }
+        let museDue = claudeAccounts().indices.contains { hasCookie($0) && now.timeIntervalSince(lastClaudeFetch[$0]) >= 1800 }
         if museDue { fetchClaude() }
         let active = newestCodexActivity().map { now.timeIntervalSince($0) < 180 } ?? false
-        let codexInterval: TimeInterval = active ? 60 : 1800
+        // 60 s fast lane OFF since 2026-11-18 (user: Codex rarely
+        // used now); Codex fetches ride the 30 min cadence until the
+        // flag is set: defaults write local.quotameter.app
+        // qm_codex_fastlane -bool true
+        let codexInterval: TimeInterval = (UserDefaults.standard.bool(forKey: "qm_codex_fastlane") && active) ? 60 : 1800
         if now.timeIntervalSince(lastCodexFetch) >= codexInterval { fetchCodex() }
         if now.timeIntervalSince(lastCreditsFetch) >= (active ? 300 : 1800) { fetchCredits() }
         if now.timeIntervalSince(lastStatsFetch) >= (active ? 120 : 1800) { computeStats() }
@@ -2589,14 +5335,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     }
 
     private func fetchClaude() {
-        for i in 0...1 where hasCookie(i) { fetchClaudeAccount(i) }
-        if !hasCookie(0) && !hasCookie(1) {
-            claudeStatuses[0] = L("未设置 Cookie：点我后选「设置 Cookie…」")
+        let idx = claudeAccounts().indices
+        for i in idx where hasCookie(i) { fetchClaudeAccount(i) }
+        if idx.allSatisfy({ !hasCookie($0) }), claudeStatuses.indices.contains(claudePrimary) {
+            claudeStatuses[claudePrimary] = L("未设置 Cookie：点我后选「设置 Cookie…」")
             updateClaudeUI()
         }
     }
 
     private func fetchClaudeAccount(_ i: Int) {
+        guard claudeClients.indices.contains(i), !claudeFetching[i] else { return }
+        if claudeCookieMode(i) == "web" {
+            // Refresh the fetch cookie from the account's own web
+            // window first, then run the normal fetch.
+            claudeFetching[i] = true
+            harvestWebCookie(slot: i) { [weak self] found in
+                guard let self = self else { return }
+                self.claudeFetching[i] = false
+                if found { self.fetchClaudeAccountNow(i) }
+                else if let id = claudeAccountID(at: i),
+                        !(UserDefaults.standard.string(forKey: claudeCookieKey(id)) ?? "").isEmpty {
+                    // The account's data store reads empty until a
+                    // web view has used it in this process (observed
+                    // 2026-11-13: after every relaunch the web-mode
+                    // account fetched nothing until its window was
+                    // opened once). A mirrored cookie from an
+                    // earlier harvest is a live session in the usual
+                    // case, so ride it instead of blanking the
+                    // account until the window happens to open
+                    // (dev48). If it has truly expired, the fetch
+                    // fails auth and the healer path asks for the
+                    // window again, exactly as before.
+                    self.fetchClaudeAccountNow(i)
+                }
+                else {
+                    self.claudeUsages[i] = nil
+                    self.claudeStatuses[i] = L("未在网页窗登录")
+                    self.updateClaudeUI()
+                }
+            }
+            return
+        }
+        fetchClaudeAccountNow(i)
+    }
+
+    private func fetchClaudeAccountNow(_ i: Int) {
         if claudeFetching[i] { return }
         claudeFetching[i] = true
         lastClaudeFetch[i] = Date()
@@ -2608,7 +5391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                 switch outcome {
                 case .ok(let u):
                     self.claudeUsages[i] = u; self.claudeStatuses[i] = L("正常")
-                    logLine("Muse[\(i + 1)] ok used=\(Int(u.percentUsed))%")
+                    logLine("Muse[\(i + 1)] ok used=\(Int(u.percentUsed))%" + (u.topupLeftTokens.map { " pool=\(Int($0))" } ?? ""))
                     self.checkWindow(key: "claude-weekly-\(i + 1)", name: L("Muse %@ 每周额度", label), remaining: u.remaining)
                 case .noCookie:
                     self.claudeStatuses[i] = L("未设置 Cookie")
@@ -2649,6 +5432,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let on = pingAuto.state == .on
         UserDefaults.standard.set(on, forKey: "qm_ping_auto")
         logLine("ping auto: \(on)")
+    }
+
+    @objc private func pingModeChanged() {
+        let planned = pingModeSeg.selectedSegment == 1
+        UserDefaults.standard.set(planned, forKey: "qm_ping_planned")
+        logLine("ping mode: \(planned ? "planned" : "instant")")
+        applyPlanUI()
+        syncPanelSize(codexPopover)
+    }
+
+    @objc private func pingPlanChanged() {
+        UserDefaults.standard.set(pingPlanHourPop.selectedTag(), forKey: "qm_ping_plan_start")
+        UserDefaults.standard.set(pingPlanWinPop.selectedTag(), forKey: "qm_ping_plan_windows")
+        logLine("ping plan: start=\(pingPlanHourPop.selectedTag()):00 windows=\(pingPlanWinPop.selectedTag())")
+        applyPlanUI()
+    }
+
+    private func applyPlanUI() {
+        let planned = UserDefaults.standard.bool(forKey: "qm_ping_planned")
+        pingPlanRow.isHidden = !planned
+        pingPlanTotal.isHidden = !planned
+        let n = UserDefaults.standard.object(forKey: "qm_ping_plan_windows") as? Int ?? 2
+        pingPlanTotal.stringValue = L("共 %d 小时", n * 5)
     }
 
     private func threadEntries() -> [(id: String, name: String, updated: Date)] {
@@ -3031,6 +5837,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     /// True while a known reset moment has passed but has not been processed yet.
     private func pingBoundaryPending(now: Date) -> Bool {
         let d = UserDefaults.standard
+        if d.bool(forKey: "qm_ping_auto"), d.bool(forKey: "qm_ping_planned") {
+            let startHour = d.object(forKey: "qm_ping_plan_start") as? Int ?? 9
+            let planN = d.object(forKey: "qm_ping_plan_windows") as? Int ?? 2
+            if let planStart = Calendar.current.date(bySettingHour: startHour, minute: 0, second: 0, of: now), now >= planStart {
+                let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
+                let counted = d.string(forKey: "qm_ping_plan_day") == df.string(from: now) ? d.integer(forKey: "qm_ping_plan_count") : 0
+                if counted < planN, !codexSessionAnchored { return true }
+            }
+        }
         if d.bool(forKey: "qm_ping_auto") {
             let prev = d.double(forKey: "qm_ping_prev_reset")
             if prev > 0, now.timeIntervalSince1970 >= prev,
@@ -3049,12 +5864,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     /// moment has passed and the fresh window is still <=5% used, it has not been
     /// anchored yet — ping now. The boundary is marked processed either way
     /// (pinged, skipped for low weekly quota, or already started by the user).
+    /// Plan-mode bookkeeping: count each newly appeared active session
+    /// window once, attributed to the day it started (reset − 5h). Runs
+    /// in both modes so switching to plan mode mid-day starts sane.
+    /// Whether the session window is genuinely anchored. The usage
+    /// API reports a rolling reset_at (about now + 5h, different on
+    /// every poll) when NO window is running; that phantom used to
+    /// fool the plan counter (a "new window" on every fetch — 34 in
+    /// a day) and the plan fire guard (reset forever in the future),
+    /// so plan mode could never fire on an idle day (2026-11-09).
+    /// A real window's reset is identical across polls — or the
+    /// window already shows usage.
+    private var codexSessionAnchored = false
+
+    private func noteWindowStart(u: CodexUsage) {
+        let d = UserDefaults.standard
+        let now = Date()
+        let rv = u.sessionReset?.timeIntervalSince1970 ?? 0
+        let obs = d.double(forKey: "qm_ping_obs_reset")
+        var anchored = false
+        if let r = u.sessionReset, r > now {
+            if (u.sessionUsed ?? 0) > 0 { anchored = true }
+            else if obs > 0, abs(rv - obs) <= 2 { anchored = true }
+        }
+        codexSessionAnchored = anchored
+        d.set(rv, forKey: "qm_ping_obs_reset")
+        guard anchored, let r = u.sessionReset else { return }
+        guard d.double(forKey: "qm_ping_plan_last_reset") != rv else { return }
+        d.set(rv, forKey: "qm_ping_plan_last_reset")
+        let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
+        let startDay = df.string(from: r.addingTimeInterval(-5 * 3600))
+        if d.string(forKey: "qm_ping_plan_day") == startDay {
+            d.set(d.integer(forKey: "qm_ping_plan_count") + 1, forKey: "qm_ping_plan_count")
+        } else {
+            d.set(startDay, forKey: "qm_ping_plan_day")
+            d.set(1, forKey: "qm_ping_plan_count")
+        }
+        logLine("ping plan: window counted day=\(startDay) n=\(d.integer(forKey: "qm_ping_plan_count"))")
+    }
+
+    /// Plan mode: before the day's start time nothing fires. From the
+    /// start time on, whenever no session window is running and fewer
+    /// windows have started today than the plan allows, one ping
+    /// anchors the next window — the first lands on the start time,
+    /// the rest chain back-to-back, then the day stops.
+    private func checkPlannedPing(u: CodexUsage, now: Date) {
+        let d = UserDefaults.standard
+        guard !pingSending else { return }
+        if let w = u.weeklyRemaining, w < 10 { return }
+        let startHour = d.object(forKey: "qm_ping_plan_start") as? Int ?? 9
+        let planN = d.object(forKey: "qm_ping_plan_windows") as? Int ?? 2
+        guard let planStart = Calendar.current.date(bySettingHour: startHour, minute: 0, second: 0, of: now),
+              now >= planStart else { return }
+        let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
+        let counted = d.string(forKey: "qm_ping_plan_day") == df.string(from: now) ? d.integer(forKey: "qm_ping_plan_count") : 0
+        guard counted < planN else { return }
+        if codexSessionAnchored { return }
+        guard (u.sessionUsed ?? 0) <= 5 else { return }
+        // Backoff after any planned fire: on success the next fetch
+        // sees the new window anyway, so this only throttles retries
+        // after a failed fire.
+        guard now.timeIntervalSince1970 - d.double(forKey: "qm_ping_plan_last_fire") >= 900 else { return }
+        d.set(now.timeIntervalSince1970, forKey: "qm_ping_plan_last_fire")
+        logLine("ping plan: fire window \(counted + 1) of \(planN)")
+        runPing(auto: true)
+    }
+
     private func detectRoll(u: CodexUsage) {
         let d = UserDefaults.standard
         let now = Date()
         var due5: Date?
         var dueW: Date?
-        if d.bool(forKey: "qm_ping_auto") {
+        noteWindowStart(u: u)
+        if d.bool(forKey: "qm_ping_auto"), d.bool(forKey: "qm_ping_planned") {
+            checkPlannedPing(u: u, now: now)
+        } else if d.bool(forKey: "qm_ping_auto") {
             let prev = d.double(forKey: "qm_ping_prev_reset")
             if prev > 0, now.timeIntervalSince1970 >= prev,
                d.double(forKey: "qm_ping_last_reset") < prev {
@@ -3085,9 +5969,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         }
     }
 
-    @objc private func swapClaudePrimary() {
-        claudePrimary = 1 - claudePrimary
-        logLine("Muse primary -> \(claudePrimary + 1)")
+    @objc private func setClaudePrimaryClicked(_ sender: NSButton) {
+        let i = sender.tag
+        guard claudeAccounts().indices.contains(i), i != claudePrimary else { return }
+        claudePrimary = i
+        logLine("Muse primary -> \(i + 1)")
+        rebuildClaudeRows()
         updateClaudeUI()
     }
 
@@ -3102,15 +5989,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     /// other account is clearly healthier, promote the other one.
     private func maybeAutoSwitchClaude() {
         guard UserDefaults.standard.bool(forKey: "qm_claude_autoswitch") else { return }
-        let p = claudePrimary, o = 1 - p
-        guard hasCookie(o), let pu = claudeUsages[p], let ou = claudeUsages[o] else { return }
-        if pu.remaining < 15, ou.remaining > pu.remaining + 10 {
-            claudePrimary = o
-            logLine("Muse auto switch: primary -> \(o + 1) (was \(Int(pu.remaining.rounded()))%, other \(Int(ou.remaining.rounded()))%)")
-            notify(id: "claude-autoswitch-\(Int(Date().timeIntervalSince1970))",
-                   title: L("Muse 主账号已自动切换"),
-                   body: L("%@ 成为主账号（原主账号仅剩 %d%%）", claudeName(o), Int(pu.remaining.rounded())))
+        let p = claudePrimary
+        guard claudeUsages.indices.contains(p), let pu = claudeUsages[p], pu.remaining < 15 else { return }
+        var best: Int? = nil
+        for i in claudeUsages.indices where i != p && hasCookie(i) {
+            guard let u = claudeUsages[i], u.remaining > pu.remaining + 10 else { continue }
+            if best == nil || u.remaining > (claudeUsages[best!] ?? pu).remaining { best = i }
         }
+        guard let o = best, let ou = claudeUsages[o] else { return }
+        claudePrimary = o
+        logLine("Muse auto switch: primary -> \(o + 1) (was \(Int(pu.remaining.rounded()))%, other \(Int(ou.remaining.rounded()))%)")
+        notify(id: "claude-autoswitch-\(Int(Date().timeIntervalSince1970))",
+               title: L("Muse 主账号已自动切换"),
+               body: L("%@ 成为主账号（原主账号仅剩 %d%%）", claudeName(o), Int(pu.remaining.rounded())))
+        rebuildClaudeRows()
     }
 
     @objc private func pingAutoWeeklyChanged() {
@@ -3168,7 +6060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                 if let s = u.sessionRemaining { parts.append(L("5 小时剩 %d%%", Int(s.rounded()))) }
                 if let w = u.weeklyRemaining { parts.append(L("周剩 %d%%", Int(w.rounded()))) }
             }
-            for i in 0...1 where self.hasCookie(i) {
+            for i in claudeAccounts().indices where self.hasCookie(i) {
                 if let cu = self.claudeUsages[i] {
                     parts.append(L("Muse %@ 剩 %d%%", claudeName(i), Int(cu.remaining.rounded())))
                 }
@@ -3227,14 +6119,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                 dispRemaining = u.weeklyRemaining; dispReset = u.weeklyReset
             }
             b.image = ringIconImage(remaining: dispRemaining, icon: codexAppIcon)
-            if let r = dispRemaining {
-                b.title = "\(Int(r.rounded()))%" + (compactMode ? "" : (dispReset.map { " · " + compactCountdown($0.timeIntervalSinceNow) } ?? ""))
-            } else { b.title = "--" }
-            var lenCands: [String] = []
-            if let s = u.sessionRemaining { lenCands.append("\(Int(s.rounded()))%" + (compactMode ? "" : (u.sessionReset.map { " · " + compactCountdown($0.timeIntervalSinceNow) } ?? ""))) }
-            if let wk = u.weeklyRemaining { lenCands.append("\(Int(wk.rounded()))%" + (compactMode ? "" : (u.weeklyReset.map { " · " + compactCountdown($0.timeIntervalSinceNow) } ?? ""))) }
-            if !lenCands.isEmpty { fitItemLength(codexItem, candidates: lenCands) }
-            cxSessionRow.setData(title: L("会话（5 小时）"), remaining: u.sessionRemaining, sub: resetSub(u.sessionReset))
+            func cxT(_ rem: Double?, _ reset: Date?, session: Bool) -> String {
+                guard let rem else { return "--" }
+                var t = "\(Int(rem.rounded()))%"
+                // The session countdown is only real while a window
+                // is anchored; unanchored, the API's rolling reset
+                // would show a phantom "4h59m" all day long.
+                if showCountdown, let reset, !session || codexSessionAnchored {
+                    t += " " + compactCountdown(reset.timeIntervalSinceNow)
+                }
+                return t
+            }
+            let dispIsWeekly = (codexHovering && u.weeklyRemaining != nil) || (u.sessionRemaining == nil && u.weeklyRemaining != nil)
+            b.title = cxT(dispRemaining, dispReset, session: !dispIsWeekly)
+            fitItemLength(codexItem, candidates: [cxT(u.sessionRemaining, u.sessionReset, session: true), cxT(u.weeklyRemaining, u.weeklyReset, session: false)])
+            evaluateBarRung()
+            cxSessionRow.setData(title: L("会话（5 小时）"), remaining: u.sessionRemaining, sub: codexSessionAnchored ? resetSub(u.sessionReset) : L("未开始"))
             let (bt, urgent) = burnInfo()
             cxBurn.stringValue = bt
             cxBurn.textColor = urgent ? .systemOrange : .secondaryLabelColor
@@ -3274,6 +6174,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         pingTarget.stringValue = pname.isEmpty ? L("目标对话：未选择") : L("目标对话：%@", pname)
         pingAuto.state = UserDefaults.standard.bool(forKey: "qm_ping_auto") ? .on : .off
         pingAutoWeekly.state = UserDefaults.standard.bool(forKey: "qm_ping_auto_weekly") ? .on : .off
+        pingModeSeg.selectedSegment = UserDefaults.standard.bool(forKey: "qm_ping_planned") ? 1 : 0
+        pingPlanHourPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_ping_plan_start") as? Int ?? 9)
+        pingPlanWinPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_ping_plan_windows") as? Int ?? 2)
+        applyPlanUI()
         digestSwitch.state = UserDefaults.standard.bool(forKey: "qm_digest_on") ? .on : .off
         renderPingHistory()
         cxBurn.isHidden = cxBurn.stringValue.isEmpty
@@ -3299,7 +6203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         var parts: [String] = []
         var renderedPool = false
         if let left = u.topupLeftTokens, let used = u.topupUsedPct {
-            parts.append(L("额外池已用 %d%%（剩余 %@）", Int(used.rounded()), fmtPoolTokens(left)))
+            parts.append(L("额外池已用 %d%%（剩余 %@）", Int(used.rounded()), fmtPoolPrecise(left)))
             renderedPool = true
         } else if let x = u.topupText {
             let core = x.split(separator: "：", maxSplits: 1).last.map(String.init) ?? x
@@ -3312,21 +6216,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     private func fillClaudeRow(_ row: BarRow, extra: NSTextField, index i: Int, isPrimary: Bool, tip: inout [String]) {
         let label = claudeName(i) + (isPrimary ? L("（主账号）") : "") + " · " + (claudeSurface(i) == "app" ? L("应用") : L("网页"))
+        let dot: NSColor? = claudeAccounts().indices.filter { hasCookie($0) }.count >= 2 ? claudeDotColor(i) : nil
         if let u = claudeUsages[i] {
             var sub = resetSub(u.resetsAt)
             if let left = u.tokensLeftText { sub += " · \(left)" }
-            row.setData(title: label, remaining: u.remaining, sub: sub)
+            row.setData(title: label, remaining: u.remaining, sub: sub, dot: dot)
             extra.stringValue = claudeExtraText(u)
             tip.append(L("%@ 每周剩余 %d%%", label, Int(u.remaining.rounded())) + (u.resetsAt.map { L(" · %@ 重置", fmtReset($0)) } ?? ""))
             if !extra.stringValue.isEmpty { tip.append("\(label) \(extra.stringValue)") }
         } else if hasCookie(i) {
-            row.setData(title: label, remaining: nil, sub: claudeStatuses[i])
+            row.setData(title: label, remaining: nil, sub: claudeStatuses[i], dot: dot)
             extra.stringValue = ""
             tip.append(L("%@：%@", label, claudeStatuses[i]))
         } else {
-            row.setData(title: label, remaining: nil, sub: i == 0 ? claudeStatuses[i] : L("未设置：在「设置 Cookie…」里粘贴账号 2 的 Cookie"))
+            let noneConfigured = claudeAccounts().indices.allSatisfy { !hasCookie($0) }
+            row.setData(title: label, remaining: nil, sub: (i == claudePrimary && noneConfigured) ? claudeStatuses[i] : L("未设置：在「设置 Cookie…」里配置"), dot: dot)
             extra.stringValue = ""
         }
+    }
+
+    /// Account identity for the menu bar: a badge on the ring icon
+    /// instead of a name prefix in the title (shown whenever two or
+    /// more accounts are configured). Colours come from
+    /// kClaudePalette by roster position; the panel rows carry the
+    /// same colours as dots so the mapping is learnable.
+    private func claudeBadge(_ i: Int) -> (ch: String, color: NSColor)? {
+        guard claudeAccounts().indices.filter({ hasCookie($0) }).count >= 2 else { return nil }
+        let ch = claudeCustomName(i).flatMap { $0.first.map(String.init) } ?? "\(i + 1)"
+        return (ch, kClaudePalette[i % kClaudePalette.count])
+    }
+
+    private func claudeDotColor(_ i: Int) -> NSColor { kClaudePalette[i % kClaudePalette.count] }
+
+    /// The menu-bar title account i would show right now (pool
+    /// takeover included), in the current rung's format.
+    private func claudeBarTitle(_ i: Int) -> String? {
+        let autoSwitchOn = UserDefaults.standard.bool(forKey: "qm_claude_autoswitch")
+        guard let u = claudeUsages[i] else { return nil }
+        if u.remaining <= 0, !autoSwitchOn, u.topupUsedPct != nil, let poolLeft = u.topupLeftTokens {
+            return L("池") + fmtPoolTokens(poolLeft).replacingOccurrences(of: " ", with: "")
+        }
+        var t = "\(Int(u.remaining.rounded()))%"
+        if showCountdown, let r = u.resetsAt { t += " " + compactCountdown(r.timeIntervalSinceNow) }
+        return t
     }
 
     private func updateClaudeUI() {
@@ -3334,44 +6266,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         var tip: [String] = []
         maybeAutoSwitchClaude()
         let primary = claudePrimary
-        let other = 1 - primary
-        let disp = (claudeHovering && hasCookie(other)) ? other : primary
-        if let u = claudeUsages[disp] {
-            b.image = ringIconImage(remaining: u.remaining, icon: claudeAppIcon)
+        // Hovering the ring previews the first other configured
+        // account (with two accounts this is exactly the old
+        // "other"); the ring itself always returns to the primary.
+        let other = claudeAccounts().indices.first { $0 != primary && hasCookie($0) } ?? primary
+        let disp = (claudeHovering && other != primary) ? other : primary
+        let autoSwitchOn = UserDefaults.standard.bool(forKey: "qm_claude_autoswitch")
+        if let u = claudeUsages[disp], u.remaining <= 0, !autoSwitchOn,
+           let poolUsed = u.topupUsedPct, let poolLeft = u.topupLeftTokens {
+            b.image = ringIconImage(remaining: 100 - poolUsed, icon: claudeAppIcon, badge: claudeBadge(disp))
+            b.title = L("池") + fmtPoolTokens(poolLeft).replacingOccurrences(of: " ", with: "")
+            tip.append(L("周额度已用完，菜单栏显示额外池"))
+        } else if let u = claudeUsages[disp] {
+            b.image = ringIconImage(remaining: u.remaining, icon: claudeAppIcon, badge: claudeBadge(disp))
             var t = "\(Int(u.remaining.rounded()))%"
-            if let r = u.resetsAt, !compactMode { t += " · " + compactCountdown(r.timeIntervalSinceNow) }
-            if hasCookie(other), let cn = claudeCustomName(disp), let f = cn.first { t = "\(f) " + t }
+            if let r = u.resetsAt, showCountdown { t += " " + compactCountdown(r.timeIntervalSinceNow) }
             b.title = t
         } else {
-            b.image = ringIconImage(remaining: nil, icon: claudeAppIcon)
+            b.image = ringIconImage(remaining: nil, icon: claudeAppIcon, badge: claudeBadge(disp))
             let s = claudeStatuses[disp]
             b.title = s.hasPrefix(L("未设置")) ? L("未设置") : (s.hasPrefix(L("登录已过期")) ? L("过期") : "--")
         }
-        fillClaudeRow(muRow1, extra: muExtra1, index: primary, isPrimary: true, tip: &tip)
-        fillClaudeRow(muRow2, extra: muExtra2, index: other, isPrimary: false, tip: &tip)
-        muSwap.isHidden = !hasCookie(other)
-        if hasCookie(other) { muSwap.title = L("把「%@」设为主账号", claudeName(other)) }
-        muRowSlot = [primary, other]
-        muOpen1.title = claudeSurface(primary) == "app" ? L("打开应用") : L("打开网页")
-        muOpen2.title = claudeSurface(other) == "app" ? L("打开应用") : L("打开网页") 
+        for rv in muRowViews {
+            fillClaudeRow(rv.row, extra: rv.extra, index: rv.account, isPrimary: rv.account == primary, tip: &tip)
+            rv.openBtn.title = claudeSurface(rv.account) == "app" ? L("打开应用") : L("打开网页")
+            if rv.account != primary {
+                rv.primaryBtn.isHidden = !hasCookie(rv.account)
+                if hasCookie(rv.account) { rv.primaryBtn.title = L("把「%@」设为主账号", claudeName(rv.account)) }
+            }
+        }
+        if claudeLinksDirty {
+            claudeLinksDirty = false
+            rebuildClaudeLinkBoxes()
+        }
         muAutoSwitch.state = UserDefaults.standard.bool(forKey: "qm_claude_autoswitch") ? .on : .off
-        let latest = max(lastClaudeFetch[0], lastClaudeFetch[1])
+        let latest = lastClaudeFetch.max() ?? Date.distantPast
         if latest == Date.distantPast {
             muUpdated.stringValue = ""
         } else {
             let df = DateFormatter(); df.dateFormat = "HH:mm"
             muUpdated.stringValue = L("上次更新 %@", df.string(from: latest))
         }
-        var lenCands: [String] = [b.title]
-        for i in 0...1 {
-            if let u = claudeUsages[i] {
-                var t = "\(Int(u.remaining.rounded()))%"
-                if let r = u.resetsAt, !compactMode { t += " · " + compactCountdown(r.timeIntervalSinceNow) }
-                if hasCookie(1 - i), let cn = claudeCustomName(i), let f = cn.first { t = "\(f) " + t }
-                lenCands.append(t)
-            }
+        var cands: [String] = [b.title]
+        for i in claudeAccounts().indices where hasCookie(i) {
+            if let t = claudeBarTitle(i) { cands.append(t) }
         }
-        fitItemLength(claudeItem, candidates: lenCands)
+        fitItemLength(claudeItem, candidates: cands)
+        evaluateBarRung()
         b.toolTip = (["Muse (muse.ai)"] + tip.filter { !$0.isEmpty }).joined(separator: "\n")
         syncPanelSize(claudePopover)
     }

@@ -14,8 +14,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Sources/Info.plist "$APP/Contents/Info.plist"
 
 /usr/bin/swiftc -swift-version 5 -O -sdk "$SDK" \
-  Sources/main.swift Sources/stats.swift Sources/shortcuts.swift Sources/l10n.swift \
+  -import-objc-header Sources/bridge.h \
+  Sources/main.swift Sources/stats.swift Sources/shortcuts.swift Sources/l10n.swift Sources/cookieimport.swift \
   -o "$APP/Contents/MacOS/QuotaMeter"
+/usr/bin/strip "$APP/Contents/MacOS/QuotaMeter"
 
 ICONSET="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "$ICONSET"
