@@ -1,5 +1,7 @@
 # QuotaMeter（额度环）
 
+简体中文 · [English](README.en.md) · [日本語](README.ja.md)
+
 **Muse 多账号额度管理工具**：同时管理多个 Muse / muse.ai 账号和 OpenAI Codex 账号的额度。
 macOS 菜单栏常驻圆环显示每个账号的剩余用量与重置倒计时，附带 iOS 版（多账号额度环 + 桌面/锁屏小组件）。
 
