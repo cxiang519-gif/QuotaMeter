@@ -1,29 +1,43 @@
 # QuotaMeter（额度环）
 
-简体中文 · [English](README.en.md) · [日本語](README.ja.md)
-
 **Muse 多账号额度管理工具**：同时管理多个 Muse / muse.ai 账号和 OpenAI Codex 账号的额度。
-macOS 菜单栏常驻圆环显示每个账号的剩余用量与重置倒计时，附带 iOS 版（多账号额度环 + 桌面/锁屏小组件）。
+macOS 菜单栏常驻圆环显示每个账号的剩余用量与重置倒计时，并提供用量统计、每日小结、桌面小组件与每号独立网页窗；附带 iOS 版（多账号额度环 + 桌面/锁屏小组件）。
 
 有多个 Muse 账号、想在一个地方看清每个号还剩多少额度、哪个号先用、什么时候重置——这就是 QuotaMeter 解决的问题：
 多账号统一监控、主账号自动切换、每号独立登录互不串号，不用再逐个打开网页查额度。
 
-[English summary](#english-summary) · [下载](#下载) · [功能](#功能) · [常见问题](#常见问题)
+[English](README.en.md) · [日本語](README.ja.md) · [下载](#下载) · [功能](#功能) · [常见问题](#常见问题)
+
+> **⚠️ 桌面小组件签名限制（macOS 公开包）**
+> 公开包为 ad-hoc 签名，macOS 会忽略其中附带的桌面小组件（WidgetKit 不注册 ad-hoc 签名的扩展），
+> 因此直接下载的公开包里小组件不会出现在小组件库中。这不是故障：用自己的 Apple 开发证书
+> 从源码重新构建/重签后，小组件即可正常使用。主应用的全部功能不受影响。
+
+> **金额为估算，非账单**：Muse 服务端只提供用量百分比、不提供 token 明细。
+> 应用中显示的 Muse 金额是按公开周总量与 API 价格折算的估算区间（标注「约」），
+> 仅供比较各账号消耗量级，不能当作实际账单或应付金额。
 
 ## 下载
 
-**macOS 版**：到 [Releases](https://github.com/cxiang519-gif/QuotaMeter/releases) 下载最新版
+**macOS 版（v1.3.0）**：到 [Releases](https://github.com/cxiang519-gif/QuotaMeter/releases) 下载最新版
 `QuotaMeter-x.y.z.zip`，解压后把应用拖进「应用程序」文件夹。应用为自签名、尚未公证，
 首次打开需在 系统设置 → 隐私与安全性 点一次「仍要打开」。要求 macOS 14 或更高。
+公开包小组件的签名限制见上方醒目说明。
 
-**iOS 版**：不经 App Store 分发，提供源码自签安装：用 Xcode 打开 `ios/QMApp.xcodeproj` 构建，
-或运行 `ios/build.sh` 生成 IPA，再用 AltStore 等自签工具装到自己的 iPhone（免费签名需每周续签一次）。
-要求 iOS 17 或更高。
+**iOS 版（源码 v0.11.1）**：不经 App Store 分发，不提供预签 IPA，提供源码自签安装：
+用 Xcode 打开 `ios/QMApp.xcodeproj` 构建，或运行 `ios/build.sh` 生成 IPA，
+再用 AltStore 等自签工具装到自己的 iPhone（免费签名需每周续签一次）。
+要求 iOS 17 或更高；小组件需经 Xcode 构建签名后才可用。
 
-<img src="docs/images/menubar.png" width="374" alt="菜单栏额度环">
-<img src="docs/images/claude-panel.png" width="280" alt="Muse 多账号面板">
-<img src="docs/images/codex-panel.png" width="290" alt="Codex 面板">
-<img src="docs/images/system-panel.png" width="725" alt="系统资源面板">
+## 截图
+
+![用量统计：近 30 天每日金额按账号堆叠](docs/images/usage-30d.png)
+
+![账号拆解：今日分账号消耗、剩余与重置倒计时](docs/images/account-breakdown.png)
+
+![桌面小组件（大号）：五账号剩余与近 7 天金额](docs/images/widget-large.png)
+
+图注：截图中账号名为示例（账号1–5）；金额为按公开周总量与 API 价格折算的估算区间，非账单。
 
 ## 功能
 
@@ -36,11 +50,36 @@ macOS 菜单栏常驻圆环显示每个账号的剩余用量与重置倒计时�
   多开多个账号同时在线，不会互相顶号。登录方式三种：网页窗登录（在应用内网页里登一次即可）、
   从 Chrome 自动导入 Cookie、手动粘贴 Cookie；会话被服务端轮换失效时有自愈重试。
 - **不开窗也能看额度**：账号登录过一次后，后台凭镜像会话直接取数，不需要把网页窗开着。
-- **每号内置网页窗**：点账号即可打开该号的 muse.ai 网页窗（已登录状态），支持文件上传、
-  文件下载（保存面板 + 完成通知）、连接器 OAuth 授权弹窗、对话内链接分流打开。
+- **会话到期提醒**：会话约 7 天到期的第 6 天提醒，点击直达重登；掉线文案按来源分流。
 - **快捷对话**：把常用对话按账号存进面板，点一下直达（主账号可直接在 Muse 应用里打开，
   其余账号在自己的网页窗里打开）；在网页窗里右键即可「把当前对话加入快捷对话」或复制链接。
 - 额度用完、每周重置、额外池余额等关键变化有系统通知。
+
+### 用量统计与每日小结（1.3.0 新增）
+
+- **用量统计页**：今日／7 天／30 天分账号消耗与估算金额并显（金额为区间估算并标注「约」），
+  实时剩余与重置倒计时，堆叠柱图可点选看每号明细，一键刷新。
+- **每日小结**：多行排版（总计／Codex／每号今日消耗与剩余），通知点击直达历史列表，
+  历史保留 30 天，设置窗内可查。
+- **设置窗重做**：左侧栏（通用／用量统计／每日小结／账号）；面板只留状态与高频动作，
+  设置全部迁入设置窗。
+
+### 桌面小组件（macOS，1.3.0 新增）
+
+- 三尺寸：小号主账号环＋今日金额，中号五账号条，大号加近 7 天金额图。
+- 点击跳用量页、账号行跳账号页，组件内有刷新按钮。
+- **⚠️ 签名限制**：公开包为 ad-hoc 签名，macOS 会忽略其中小组件；
+  用自己的 Apple 开发证书重签后可用。主应用功能不受影响。
+
+### 每号内置网页窗
+
+- 点账号即可打开该号的 muse.ai 网页窗（已登录状态），支持文件上传、
+  文件下载（保存面板 + 完成通知）、连接器 OAuth 授权弹窗、对话内链接分流打开。
+- **导航浮动胶囊**：离开主站才出现后退／前进／刷新；登录后自动刷新额度；
+  语音对话支持麦克风权限。
+- **故障自恢复**：白屏／黑屏空白／出错页／timed out／纯文本错误页自动退避重载（不清登录），
+  断网后重开自动重载；Cmd+Shift+R 强刷、Cmd+Option+R 清缓存重开。
+- **关窗行为可选**：默认关窗释放省内存；设置里可开「关闭后保持对话」秒回原页面（上限 5 窗）。
 
 ### OpenAI Codex
 
@@ -51,9 +90,11 @@ macOS 菜单栏常驻圆环显示每个账号的剩余用量与重置倒计时�
 - **卡窗口**：五小时窗口重置后自动发出一句极小的问候，让新窗口立即开始计时；
   计划模式可设定每天锚定窗口的时间与数量。周窗口有独立开关，周额度过低时自动跳过。
 
-### 系统资源面板
+### 菜单栏与系统资源面板
 
-- 按应用分组的内存 / CPU / 能耗 Top 5（附「系统及其他」汇总行），整机一小时曲线。
+- Muse／Codex 图标显示开关（至少保留一个防呆）；池模式显示周额度恢复倒计时。
+- 按应用分组的内存 / CPU / 能耗 Top 5（附「系统及其他」汇总行），整机一小时曲线；
+  外接盘指示灯（事件驱动、零轮询）。
 - **网络监控**：下行 / 上行实时速率曲线、链路协商速率、峰值与累计流量。
 - 面板可钉住、可缩放；所有采样只在面板打开时运行，关掉即停。
 
@@ -63,24 +104,28 @@ macOS 菜单栏常驻圆环显示每个账号的剩余用量与重置倒计时�
 - 菜单栏空间自适应：刘海屏空间不足时自动收缩形态（阶梯），也可开「优先保留额度环」永不让位。
 - 三语界面：简体中文 / English / 日本語，跟随系统或手动切换。
 - 开机自启、极简模式（只留图标与百分比）、低额提醒阈值可调、手动检查更新。
-- 小而美：单个 Swift 程序、无第三方依赖、自签名包体约 1.2 MB；无后台轮询，
-  取数与采样都只在需要的时刻发生。
+- 小而美：单个 Swift 程序、无第三方依赖；无后台轮询，取数与采样都只在需要的时刻发生。
 
-### iOS 版
+### iOS 版（源码 v0.11.1）
 
-- 多个 Muse 账号的额度环、重置倒计时与额外池显示，账号可增删、改名、排序。
+- 多个 Muse 账号的额度环、重置倒计时与额外池显示，账号可增删、改名、排序；
+  用量页与每日小结。
 - **主屏幕小组件**（分段环样式，多账号一览）与**锁屏小组件**（圆形 / 矩形）。
 - 每号独立网页窗登录，会话保存在本机；登录态另有 iCloud 钥匙串备份，
   删除重装后可恢复账号名单与登录。
-- 完整的下载管理：进度显示、下载列表、断点续传、页面内生成的文件（blob）也能下载；
+- 网页窗媒体内联播放、外链 Safari 浮层、空间 iframe 白屏防护；
+  完整的下载管理：进度显示、下载列表、断点续传、页面内生成的文件（blob）也能下载；
   点视频自动进系统全屏播放器。
-- 后台刷新（系统调度）＋本地通知：额度重置、剩余过低时提醒。
-- iOS 版目前只支持 Muse 账号（Codex 不在 iOS 版范围内）。
+- 后台刷新（系统调度，不保证准时）＋本地通知与通知按钮：额度重置、剩余过低时提醒。
+  新消息实时推送做不了（无服务端推送通道）。
+- iOS 版目前只支持 Muse 账号（Codex 不在 iOS 版范围内）；自签路线，最低 iOS 17，不提供预签包。
 
 ## 从源码构建
 
 **macOS**：装好 Xcode 命令行工具后，在仓库根目录运行 `./build.sh`（生成 `QuotaMeter.app`），
 或 `./build.sh --install` 直接装到「应用程序」并启动。
+无本地签名配置时构建自动使用 ad-hoc 签名，此时桌面小组件会被系统忽略（见上方签名限制）；
+要用小组件，请用自己的 Apple 开发证书签名构建。
 
 **iOS**：用 Xcode 打开 `ios/QMApp.xcodeproj` 构建，或运行 `ios/build.sh` 生成 IPA 后自签安装。
 工程不包含任何证书、描述文件或个人配置，签名请用自己的 Apple ID / 自签工具完成。
@@ -99,6 +144,14 @@ macOS 菜单栏常驻圆环显示每个账号的剩余用量与重置倒计时�
 开启自动切换后，QuotaMeter 会在主号低于阈值时把主账号切到剩余最健康的另一个号；
 也可以在面板里一键手动设为主账号。
 
+**下载的公开包里为什么找不到桌面小组件？**
+公开包为 ad-hoc 签名，macOS 会忽略其中的小组件扩展，这是系统签名规则所致，不是故障。
+用自己的 Apple 开发证书从源码重新构建/重签后，小组件即可使用；主应用功能不受影响。
+
+**用量统计里的金额准吗？**
+是估算。Muse 服务端只给用量百分比、不给 token 明细，金额按公开周总量与 API 价格
+折算成区间并标注「约」，只适合比较各账号消耗量级，不是账单。
+
 **Codex 的 5 小时窗口总是浪费掉一段，怎么让窗口一重置就开始计时？**
 打开「卡窗口」：窗口重置的瞬间应用会自动发出一句极小的问候触发新窗口计时；
 计划模式还能指定每天在固定时间锚定窗口。
@@ -110,24 +163,19 @@ macOS 菜单栏常驻圆环显示每个账号的剩余用量与重置倒计时�
 不会。额度取数只与 muse.ai / OpenAI 官方接口通信；Codex 的 token 统计在本机读日志计算。
 登录会话只保存在本机（iOS 版另有 iCloud 钥匙串备份，存在你自己的 iCloud 里）。
 
-## English Summary
+## 免责声明
 
-QuotaMeter is a multi-account quota manager for **Muse (muse.ai)** and **OpenAI Codex**.
-The macOS menu bar app shows one ring per account — remaining usage and reset countdown —
-for an unlimited number of Muse accounts, each with its own isolated in-app web session
-(no account cross-talk), automatic primary-account switching, per-account quick links to
-conversations, and a built-in web window per account. It also tracks Codex 5-hour/weekly
-windows, reset credits with expiry alerts, local token/cost statistics, and a window keeper
-that starts a fresh 5-hour window the moment it resets. A system panel shows per-app
-memory/CPU/energy top-5 and live network throughput. The iOS companion app provides
-multi-account Muse quota rings plus home-screen and lock-screen widgets, installed by
-self-signing (e.g. AltStore). Single-file Swift, no third-party dependencies, sampling only
-while the panel is open.
-
-Keywords: Muse multi-account manager, manage multiple Muse accounts, Muse quota
-tracker, muse.ai usage limit monitor, Codex rate limit menu bar, Claude 多账号， Muse 多开，
-额度监控， 额度管理.
+QuotaMeter 是非官方的第三方工具，与 Anthropic、OpenAI 无隶属或背书关系；
+Muse、muse.ai、Codex 等名称与商标归其各自权利人所有。
+额度数据来自各服务面向已登录用户的接口，接口与页面结构可能随时变更，
+功能可能因此暂时或永久失效；请遵守各服务的服务条款，使用风险自负。
+应用中显示的 Muse 金额为折算估算（见上），Codex 费用为本地日志估算，
+均不构成账单依据。软件按「现状」提供，不作任何明示或默示担保，详见许可文件。
 
 ## 许可
 
 见 [LICENSE](LICENSE)。第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+Keywords: Muse multi-account manager, manage multiple Muse accounts, Muse quota
+tracker, muse.ai usage limit monitor, Codex rate limit menu bar, Claude 多账号， Muse 多开，
+额度监控， 额度管理.

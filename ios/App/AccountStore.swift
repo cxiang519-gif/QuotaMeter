@@ -19,13 +19,16 @@ struct CachedUsage: Codable {
     var topupText: String?
     var topupUsedPct: Double?
     var topupLeftShort: String?
+    var poolLeftTokens: Double?
+    var poolTotalTokens: Double?
     var fetchedAt: Double
 
     var usage: ClaudeUsage {
         ClaudeUsage(percentUsed: percentUsed,
                     resetsAt: resetsAt.map { Date(timeIntervalSince1970: $0) },
                     topupText: topupText, topupUsedPct: topupUsedPct,
-                    topupLeftShort: topupLeftShort)
+                    topupLeftShort: topupLeftShort,
+                    poolLeftTokens: poolLeftTokens, poolTotalTokens: poolTotalTokens)
     }
 }
 
@@ -210,6 +213,7 @@ final class AccountStore: ObservableObject {
             resetsAt: u.resetsAt?.timeIntervalSince1970,
             topupText: u.topupText, topupUsedPct: u.topupUsedPct,
             topupLeftShort: u.topupLeftShort,
+            poolLeftTokens: u.poolLeftTokens, poolTotalTokens: u.poolTotalTokens,
             fetchedAt: Date().timeIntervalSince1970)
         if let data = try? JSONEncoder().encode(all) {
             UserDefaults.standard.set(data, forKey: usageCacheKey)
@@ -223,8 +227,22 @@ final class AccountStore: ObservableObject {
         return all
     }
     func setMirroredCookie(_ a: Account, _ cookie: String) {
+        let old = mirroredCookie(a)
         UserDefaults.standard.set(cookie, forKey: mirrorKey(a))
+        // Session clock (v0.10.0): a changed mirror means a fresh
+        // harvest/login — the ~7-day server session runs from
+        // here; day-6 reminder is (re)scheduled by NotifyCenter2.
+        if !cookie.isEmpty, cookie != old {
+            UserDefaults.standard.set(Date().timeIntervalSince1970,
+                                      forKey: "qmios_login_at_" + a.id)
+            NotifyCenter2.scheduleSessionReminder(account: a)
+        }
         writeBackup()
+    }
+
+    func loginAt(_ a: Account) -> Date? {
+        let t = UserDefaults.standard.double(forKey: "qmios_login_at_" + a.id)
+        return t > 0 ? Date(timeIntervalSince1970: t) : nil
     }
 }
 
@@ -263,5 +281,250 @@ private enum KeychainBackup {
         var out: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess else { return nil }
         return out as? Data
+    }
+}
+
+// MARK: - usage engine (v0.10.0, Mac dev80-94 parity)
+//
+// Daily consumption accumulator + money estimate + 90-day records
+// + digest history, mirroring the macOS口径: plan weekly tokens
+// Free 100M / Power 500M / Maximum 3B (publicly reported), blended
+// Spark rate $1.85/M, figures labelled 约. iOS background fetch is
+// system-scheduled, so accumulation granularity is coarser than
+// the resident Mac app — increments are banked whenever a fetch
+// happens (foreground refresh or BG wake), never polled.
+
+struct DayAccountUsage: Codable {
+    var weeklyPct: Double = 0      // percentage points consumed that day
+    var poolTokens: Double = 0
+    var usd: Double = 0
+}
+
+struct DayUsage: Codable {
+    var date: String               // yyyy-MM-dd (local)
+    var accounts: [String: DayAccountUsage] = [:]
+    var totalUSD: Double { accounts.values.reduce(0) { $0 + $1.usd } }
+}
+
+struct DigestEntry: Codable, Identifiable {
+    var date: String
+    var totalUSD: Double
+    var body: String
+    var id: String { date }
+}
+
+enum UsageEngine {
+    static let blendedUSDPerMillion = 1.85
+    static let planWeeklyTokens: [String: Double] = [
+        "free": 100_000_000, "power": 500_000_000, "maximum": 3_000_000_000,
+    ]
+    static let plans = ["free", "power", "maximum"]
+    static func planName(_ p: String) -> String {
+        ["free": "Free", "power": "Power", "maximum": "Maximum"][p] ?? "Free"
+    }
+    static func plan(for accountID: String) -> String {
+        let p = UserDefaults.standard.string(forKey: "qmios_plan_" + accountID) ?? "free"
+        return plans.contains(p) ? p : "free"
+    }
+    static func setPlan(_ p: String, for accountID: String) {
+        UserDefaults.standard.set(p, forKey: "qmios_plan_" + accountID)
+    }
+
+    private static let accKey = "qmios_daily_acc_v1"
+    private static let daysKey = "qmios_daily_usage_v1"
+    private static let digestKey = "qmios_digest_history_v1"
+
+    private struct Acc: Codable {
+        var date: String
+        var lastPct: Double?
+        var lastPoolLeft: Double?
+        var todayPct: Double = 0
+        var todayPool: Double = 0
+    }
+
+    static func dayString(_ date: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f.string(from: date)
+    }
+
+    static func usd(weeklyPct: Double, poolTokens: Double, accountID: String) -> Double {
+        let weekly = weeklyPct / 100 * (planWeeklyTokens[plan(for: accountID)] ?? 100_000_000)
+        return (weekly + poolTokens) / 1_000_000 * blendedUSDPerMillion
+    }
+
+    /// Bank one successful fetch into today's accumulator and the
+    /// 90-day record. Weekly increment: rise = difference; drop
+    /// (reset) = new value. Pool increment: positive balance drop.
+    static func record(accountID: String, usage u: ClaudeUsage) {
+        let today = dayString()
+        var accs = loadAccs()
+        var acc = accs[accountID] ?? Acc(date: today)
+        if acc.date != today {
+            acc = Acc(date: today, lastPct: acc.lastPct, lastPoolLeft: acc.lastPoolLeft)
+        }
+        if let last = acc.lastPct {
+            acc.todayPct += u.percentUsed >= last ? (u.percentUsed - last) : u.percentUsed
+        }
+        if let lastPool = acc.lastPoolLeft, let pool = u.poolLeftTokens, pool < lastPool {
+            acc.todayPool += lastPool - pool
+        }
+        acc.lastPct = u.percentUsed
+        if let pool = u.poolLeftTokens { acc.lastPoolLeft = pool }
+        accs[accountID] = acc
+        saveAccs(accs)
+
+        var days = loadDays()
+        if let i = days.firstIndex(where: { $0.date == today }) {
+            days[i].accounts[accountID] = DayAccountUsage(
+                weeklyPct: acc.todayPct, poolTokens: acc.todayPool,
+                usd: usd(weeklyPct: acc.todayPct, poolTokens: acc.todayPool, accountID: accountID))
+        } else {
+            days.append(DayUsage(date: today, accounts: [accountID: DayAccountUsage(
+                weeklyPct: acc.todayPct, poolTokens: acc.todayPool,
+                usd: usd(weeklyPct: acc.todayPct, poolTokens: acc.todayPool, accountID: accountID))]))
+        }
+        days.sort { $0.date < $1.date }
+        if days.count > 90 { days = Array(days.suffix(90)) }
+        saveDays(days)
+    }
+
+    static func todayUsage(accountID: String) -> DayAccountUsage {
+        loadDays().first { $0.date == dayString() }?.accounts[accountID] ?? DayAccountUsage()
+    }
+    static func todayTotalUSD() -> Double {
+        loadDays().first { $0.date == dayString() }?.totalUSD ?? 0
+    }
+    static func days() -> [DayUsage] { loadDays() }
+
+    /// Last N calendar days (oldest first), zero-filled.
+    static func lastDays(_ n: Int) -> [DayUsage] {
+        let byDate = Dictionary(uniqueKeysWithValues: loadDays().map { ($0.date, $0) })
+        let cal = Calendar.current
+        return (0..<n).reversed().map { back in
+            let d = cal.date(byAdding: .day, value: -back, to: Date()) ?? Date()
+            let key = dayString(d)
+            return byDate[key] ?? DayUsage(date: key)
+        }
+    }
+
+    static func periodUsage(accountID: String, days n: Int) -> DayAccountUsage {
+        var out = DayAccountUsage()
+        for d in lastDays(n) {
+            if let a = d.accounts[accountID] {
+                out.weeklyPct += a.weeklyPct
+                out.poolTokens += a.poolTokens
+                out.usd += a.usd
+            }
+        }
+        return out
+    }
+
+    // MARK: digest
+
+    static var digestOn: Bool {
+        get { UserDefaults.standard.object(forKey: "qmios_digest_on") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "qmios_digest_on") }
+    }
+    static var digestHour: Int {
+        get {
+            let h = UserDefaults.standard.integer(forKey: "qmios_digest_hour")
+            return (0...23).contains(h) && UserDefaults.standard.object(forKey: "qmios_digest_hour") != nil ? h : 23
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "qmios_digest_hour") }
+    }
+
+    static func digestHistory() -> [DigestEntry] {
+        guard let data = UserDefaults.standard.data(forKey: digestKey),
+              let list = try? JSONDecoder().decode([DigestEntry].self, from: data)
+        else { return [] }
+        return list.sorted { $0.date > $1.date }
+    }
+
+    /// Build (and store) the digest for a day from its record.
+    /// Returns nil when the day has no recorded consumption.
+    /// Digest body for a day without storing history — the
+    /// pre-scheduled 23:00 notification (v0.10.3) is built from
+    /// this at refresh time and replaced on every later
+    /// refresh; only makeDigest records it as sent.
+    static func digestBody(date: String, accounts: [Account],
+                           remaining: [String: Double]) -> (totalUSD: Double, body: String)? {
+        guard let day = loadDays().first(where: { $0.date == date }),
+              day.totalUSD > 0 || !day.accounts.isEmpty else { return nil }
+        var lines: [String] = []
+        for a in accounts {
+            let u = day.accounts[a.id] ?? DayAccountUsage()
+            var s = "\(a.name)：今日用 \(fmtPct(u.weeklyPct))%"
+            if u.poolTokens > 0 { s += " · 池 \(fmtTokens(Int(u.poolTokens)))" }
+            s += " · 约 $\(fmtUSD(u.usd))"
+            if let r = remaining[a.id] { s += " · 剩余 \(Int(r.rounded()))%" }
+            lines.append(s)
+        }
+        return (day.totalUSD, lines.joined(separator: "\n"))
+    }
+
+    @discardableResult
+    static func makeDigest(date: String, accounts: [Account],
+                           remaining: [String: Double]) -> DigestEntry? {
+        guard let day = loadDays().first(where: { $0.date == date }),
+              let built = digestBody(date: date, accounts: accounts,
+                                     remaining: remaining) else { return nil }
+        let body = built.body
+        let entry = DigestEntry(date: date, totalUSD: day.totalUSD, body: body)
+        var hist = digestHistory().filter { $0.date != date }
+        hist.append(entry)
+        hist.sort { $0.date > $1.date }
+        if hist.count > 30 { hist = Array(hist.prefix(30)) }
+        if let data = try? JSONEncoder().encode(hist) {
+            UserDefaults.standard.set(data, forKey: digestKey)
+        }
+        return entry
+    }
+
+    /// Due check, called after foreground refresh and BG wakes.
+    /// iOS timing is system-scheduled: the digest fires at the
+    /// first wake at/after the digest hour, or as a next-day
+    /// catch-up — never promised on the dot.
+    static func digestDueDate() -> String? {
+        guard digestOn else { return nil }
+        let today = dayString()
+        let hour = Calendar.current.component(.hour, from: Date())
+        let have = Set(digestHistory().map { $0.date })
+        if hour >= digestHour, !have.contains(today) { return today }
+        let yesterday = dayString(Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? Date())
+        if !have.contains(yesterday),
+           loadDays().contains(where: { $0.date == yesterday && $0.totalUSD > 0 }) {
+            return yesterday
+        }
+        return nil
+    }
+
+    static func fmtPct(_ v: Double) -> String {
+        v < 10 ? String(format: "%.1f", v) : String(format: "%.0f", v)
+    }
+    static func fmtUSD(_ v: Double) -> String { String(format: "%.2f", v) }
+
+    // MARK: persistence helpers
+
+    private static func loadAccs() -> [String: Acc] {
+        guard let data = UserDefaults.standard.data(forKey: accKey),
+              let m = try? JSONDecoder().decode([String: Acc].self, from: data) else { return [:] }
+        return m
+    }
+    private static func saveAccs(_ m: [String: Acc]) {
+        if let data = try? JSONEncoder().encode(m) {
+            UserDefaults.standard.set(data, forKey: accKey)
+        }
+    }
+    private static func loadDays() -> [DayUsage] {
+        guard let data = UserDefaults.standard.data(forKey: daysKey),
+              let list = try? JSONDecoder().decode([DayUsage].self, from: data) else { return [] }
+        return list
+    }
+    private static func saveDays(_ list: [DayUsage]) {
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: daysKey)
+        }
     }
 }

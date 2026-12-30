@@ -81,6 +81,7 @@ struct WidgetView: View {
         Group {
             content
         }
+        .widgetURL(URL(string: "quotameter://home"))
         .containerBackground(for: .widget) {
             Color(.systemBackground)
         }
@@ -179,7 +180,8 @@ private func displayState(for a: SnapshotAccount) -> DisplayState? {
         let poolLeft = max(0, 100 - usedPct)
         return DisplayState(fraction: poolLeft / 100,
                             bigNumber: Int(poolLeft.rounded()),
-                            isPool: true, tail: "额外额度")
+                            isPool: true,
+                            tail: a.resetsAt.map { "恢复" + countdownText($0) } ?? "额外额度")
     }
     let remaining = max(0, 100 - p)
     return DisplayState(fraction: remaining / 100,
@@ -209,8 +211,10 @@ private struct SmallView: View {
                         }
                     }
                 if d.isPool {
-                    Text("额外额度" + (account.topupLeftShort.map { " \($0)" } ?? ""))
+                    Text("额外额度" + (account.topupLeftShort.map { " \($0)" } ?? "")
+                         + (account.resetsAt.map { " · 周额度" + countdownText($0) + "后恢复" } ?? ""))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .minimumScaleFactor(0.7)
                 } else if let r = account.resetsAt {
                     Text(countdownText(r) + "后重置")
                         .font(.caption).foregroundStyle(.secondary)
@@ -218,6 +222,10 @@ private struct SmallView: View {
             } else {
                 Text("未登录").foregroundStyle(.secondary)
                     .frame(height: 92)
+            }
+            if let t = account.todayUSD {
+                Text("今日约 $\(String(format: "%.2f", t))")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Text("更新于 " + Date(timeIntervalSince1970: updatedAt)
                 .formatted(date: .omitted, time: .shortened))
@@ -233,7 +241,17 @@ private struct MediumView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
+            if let total = snapshot.todayTotalUSD {
+                Text("今日约 $\(String(format: "%.2f", total))")
+                    .font(.caption).fontWeight(.semibold)
+            }
             ForEach(snapshot.accounts.prefix(5), id: \.name) { a in
+                // v0.10.3: each medium row deep-links into that
+                // account's web window; the widget-level URL
+                // (home) covers taps outside rows and every
+                // other family.
+                Link(destination: URL(string: a.id.map { "quotameter://account/\($0)" }
+                                      ?? "quotameter://home")!) {
                 HStack(spacing: 8) {
                     Text(a.name).font(.caption).fontWeight(.medium)
                         .lineLimit(1).frame(width: 52, alignment: .leading)
@@ -246,13 +264,14 @@ private struct MediumView: View {
                         Text(d.tail)
                             .font(.caption2).foregroundStyle(.secondary)
                             .lineLimit(1)
-                            .frame(width: 76, alignment: .trailing)
+                            .frame(width: 84, alignment: .trailing)
                     } else {
                         Text("未登录").font(.caption2).foregroundStyle(.secondary)
                         Spacer()
                     }
                 }
                 .frame(maxHeight: .infinity)
+                }
             }
             Text("更新于 " + Date(timeIntervalSince1970: snapshot.updatedAt)
                 .formatted(date: .omitted, time: .shortened))

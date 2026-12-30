@@ -9,3 +9,9 @@ QuotaMeter.app/
 Payload/
 ios/.build/
 ios/.xbuild/
+signing.local.sh
+.cloudflare_token
+.github_token
+QuotaMeter-v*.zip
+*.previous-*/
+.assemble-*/

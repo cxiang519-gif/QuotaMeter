@@ -206,8 +206,10 @@ final class CodexStats {
         return days
     }
 
-    // completion: (today, trailing7Days) on an arbitrary queue.
-    func compute(completion: @escaping (DayStat, DayStat) -> Void) {
+    // completion: (today, trailing7Days, perDay) on an arbitrary
+    // queue. perDay is the same parse keyed by local day (dev84:
+    // the daily usage store backfills Codex rows from it).
+    func compute(completion: @escaping (DayStat, DayStat, [String: DayStat]) -> Void) {
         pricing.ensureLoaded()
         DispatchQueue.global(qos: .utility).async { [self] in
             if pricing.version != lastPricingVersion {
@@ -247,7 +249,7 @@ final class CodexStats {
                     last7.tokens += s.tokens; last7.cost += s.cost; last7.unpricedTokens += s.unpricedTokens
                 }
             }
-            completion(byDay[todayKey] ?? DayStat(), last7)
+            completion(byDay[todayKey] ?? DayStat(), last7, byDay)
         }
     }
 }

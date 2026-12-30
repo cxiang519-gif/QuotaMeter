@@ -231,15 +231,40 @@ final class DownloadCoordinator: NSObject, WKDownloadDelegate, WKScriptMessageHa
         }
     }
 
+    // v0.10.8: the old guard only exempted muted+looping, so the
+    // Muse charm animation (short, muted, not looping) tapped in
+    // the header was hijacked into the black native player
+    // (screenshot 2026-12-23: 8 s, muted, black). Now only a
+    // genuinely watchable video goes fullscreen: not muted, not
+    // looping, longer than 15 s (when duration is known), not
+    // inside the charm/status-avatar, and rendered large.
     private static let videoJS = """
     (function(){
       if (window.__qmVideoGuard) return; window.__qmVideoGuard = 1;
       var lastTap = 0;
+      // Belt-and-braces with allowsInlineMediaPlayback: stamp
+      // playsinline on every video the page mounts, so WebKit
+      // never promotes ambient media to the native player.
+      function stamp(v){ try{ v.setAttribute('playsinline',''); v.setAttribute('webkit-playsinline',''); }catch(_){} }
+      function scan(root){ if(!root||!root.querySelectorAll) return; if(root.tagName==='VIDEO') stamp(root); var vs=root.querySelectorAll('video'); for(var i=0;i<vs.length;i++) stamp(vs[i]); }
+      scan(document);
+      // v0.11.0: only inspect added nodes, not the whole DOM on
+      // every mutation (chat pages mutate constantly).
+      try{ new MutationObserver(function(muts){ for(var i=0;i<muts.length;i++){ var ns=muts[i].addedNodes; for(var j=0;j<ns.length;j++){ if(ns[j].nodeType===1) scan(ns[j]); } } }).observe(document.documentElement,{childList:true,subtree:true}); }catch(_){}
       document.addEventListener('pointerdown', function(){ lastTap = Date.now(); }, true);
       document.addEventListener('play', function(e){
         var v = e.target;
         if (!v || v.tagName !== 'VIDEO') return;
-        if (v.muted && v.loop) return;
+        if (v.muted || v.loop) return;
+        if (isFinite(v.duration) && v.duration > 0 && v.duration <= 15) return;
+        var el = v;
+        for (var i = 0; i < 10 && el; i++) {
+          var cls = (typeof el.className === 'string') ? el.className : '';
+          if (cls.indexOf('hatch-muse-charm') >= 0 || cls.indexOf('status-avatar') >= 0) return;
+          el = el.parentElement;
+        }
+        var r = v.getBoundingClientRect ? v.getBoundingClientRect() : {width:0,height:0};
+        if (r.width < 160 || r.height < 90) return;
         if (Date.now() - lastTap > 1200) return;
         if (v.webkitEnterFullscreen) { try { v.webkitEnterFullscreen(); } catch(_){} }
       }, true);

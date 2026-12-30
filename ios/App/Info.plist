@@ -2,22 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>local.quotameter.ios.refresh</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
 	<key>CFBundleDisplayName</key>
 	<string>额度环</string>
 	<key>CFBundleExecutable</key>
 	<string>QuotaMeterIOS</string>
-	<key>CFBundleIdentifier</key>
-	<string>local.quotameter.ios</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>QuotaMeter</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>0.9.1</string>
 	<key>CFBundleIconName</key>
 	<string>AppIcon</string>
 	<key>CFBundleIcons</key>
@@ -46,30 +40,57 @@
 			<string>AppIcon</string>
 		</dict>
 	</dict>
-	<key>CFBundleVersion</key>
-	<string>28</string>
-	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<key>CFBundleIdentifier</key>
+	<string>local.quotameter.ios</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>QuotaMeter</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.11.1</string>
+	<key>CFBundleURLTypes</key>
 	<array>
-		<string>local.quotameter.ios.refresh</string>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>local.quotameter.ios</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>quotameter</string>
+			</array>
+		</dict>
 	</array>
+	<key>CFBundleVersion</key>
+	<string>51</string>
 	<key>LSRequiresIPhoneOS</key>
-	<true/>
-	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>MinimumOSVersion</key>
 	<string>17.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>在对话里拍照或录像发送时使用相机</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>在对话里语音输入或录像时使用麦克风</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>在对话里选择照片或视频发送时访问相册</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+	</array>
 	<key>UIDeviceFamily</key>
 	<array>
 		<integer>1</integer>
 		<integer>2</integer>
 	</array>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
 		<string>arm64</string>
@@ -77,6 +98,8 @@
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 </dict>
 </plist>

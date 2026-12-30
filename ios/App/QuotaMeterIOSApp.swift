@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Foundation
 import BackgroundTasks
 import UserNotifications
@@ -6,6 +7,7 @@ import WidgetKit
 
 @main
 struct QuotaMeterIOSApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     init() {
         BundleDiag.run()
         BackgroundRefresh.register()
@@ -135,6 +137,17 @@ enum BundleDiag {
 // posts a LOCAL notification when a weekly quota has reset or
 // has just dropped to 20% or less. Timing is the system's,
 // never guaranteed.
+//
+// v0.10.3 hardening (the 2026-12-12 diagnosis: near-zero BG
+// wakes in 4 days, summary only ever posted on app open):
+// Info.plist now declares UIBackgroundModes=fetch, the refresh
+// request is re-submitted when the app enters the background
+// (not only after a foreground refresh), earliestBeginDate is
+// 30 min instead of 2 h, submission result / pending
+// notification count / authorization status are logged instead
+// of swallowed by try?, and the five accounts fetch in
+// parallel (results are then applied serially so the usage
+// accumulator's read-modify-write never races).
 
 enum BackgroundRefresh {
     static let taskID = "local.quotameter.ios.refresh"
@@ -147,58 +160,135 @@ enum BackgroundRefresh {
 
     static func schedule() {
         let req = BGAppRefreshTaskRequest(identifier: taskID)
-        req.earliestBeginDate = Date(timeIntervalSinceNow: 2 * 3600)
-        try? BGTaskScheduler.shared.submit(req)
-    }
-
-    static func requestNotificationAuthorizationIfNeeded() {
+        req.earliestBeginDate = Date(timeIntervalSinceNow: 30 * 60)
+        do {
+            try BGTaskScheduler.shared.submit(req)
+            QMLog.add("bgSchedule ok earliest=+30m")
+        } catch {
+            QMLog.add("bgSchedule FAIL \(error.localizedDescription)")
+        }
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { s in
-            if s.authorizationStatus == .notDetermined {
-                center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            center.getPendingNotificationRequests { pending in
+                QMLog.add("notif auth=\(s.authorizationStatus.rawValue) pending=\(pending.count) ids=\(pending.map { $0.identifier })")
+                QMLog.flush()
             }
         }
     }
 
+    static func requestNotificationAuthorizationIfNeeded() {
+        NotifyCenter2.registerCategories()
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { s in
+            QMLog.add("notif authCheck=\(s.authorizationStatus.rawValue)")
+            QMLog.flush()
+            if s.authorizationStatus == .notDetermined {
+                center.requestAuthorization(options: [.alert, .sound]) { granted, err in
+                    QMLog.add("notif authRequest granted=\(granted) err=\(err?.localizedDescription ?? "-")")
+                    QMLog.flush()
+                }
+            }
+        }
+    }
+
+    private struct FetchResult {
+        let account: Account
+        let mirror: String
+        let outcome: ClaudeOutcome
+    }
+
     private static func handle(_ task: BGAppRefreshTask) {
         schedule()  // chain the next wake
+        QMLog.add("bgWake \(Date())")
         let store = AccountStore()
-        let client = ClaudeClient()
         let work = Task {
-            var notes: [String] = []
+            // Parallel fetch (v0.10.3): five sequential fetches
+            // could outlive the BG time budget; fetch together,
+            // apply serially below.
+            let results: [FetchResult] = await withTaskGroup(
+                of: FetchResult.self) { group in
+                for a in store.accounts {
+                    let mirror = store.mirroredCookie(a)
+                    group.addTask {
+                        let outcome = await ClaudeClient().fetchUsage(cookie: mirror)
+                        return FetchResult(account: a, mirror: mirror, outcome: outcome)
+                    }
+                }
+                var out: [FetchResult] = []
+                for await r in group { out.append(r) }
+                // Restore roster order for snapshot/notify order.
+                let order = Dictionary(uniqueKeysWithValues:
+                    store.accounts.enumerated().map { ($1.id, $0) })
+                return out.sorted { (order[$0.account.id] ?? 0) < (order[$1.account.id] ?? 0) }
+            }
             var snapAccounts: [SnapshotAccount] = []
-            for a in store.accounts {
+            var remaining: [String: Double] = [:]
+            for r in results {
+                let a = r.account
                 let cached = store.cachedUsage(a.id)
-                var snap = SnapshotAccount(name: a.name, percentUsed: cached?.percentUsed,
+                var snap = SnapshotAccount(id: a.id, name: a.name,
+                                           percentUsed: cached?.percentUsed,
                                            resetsAt: cached?.resetsAt,
                                            topupText: cached?.topupText,
                                            topupUsedPct: cached?.topupUsedPct,
                                            topupLeftShort: cached?.topupLeftShort)
-                let mirror = store.mirroredCookie(a)
-                if !mirror.isEmpty,
-                   case .ok(let u) = await client.fetchUsage(cookie: mirror) {
+                QMLog.add("\(a.id) outcome=\(NotifyCenter2.outcomeName(r.outcome)) bg=1")
+                switch r.outcome {
+                case .ok(let u):
                     if let c = cached {
                         if let oldReset = c.resetsAt,
                            Date().timeIntervalSince1970 > oldReset,
                            u.percentUsed < c.percentUsed {
-                            notes.append("\(a.name) 的周额度已重置，现在剩余 \(Int(u.remaining.rounded()))%")
+                            NotifyCenter2.post(id: "reset-\(a.id)-\(Int(oldReset))",
+                                title: "额度已重置",
+                                body: "\(a.name) 的周额度已重置，现在剩余 \(Int(u.remaining.rounded()))%",
+                                route: "usage")
                         } else if u.remaining <= 20, (100 - c.percentUsed) > 20 {
-                            notes.append("\(a.name) 的周额度只剩 \(Int(u.remaining.rounded()))%")
+                            if NotifyCenter2.lowMuted(accountID: a.id) {
+                                QMLog.add("lowMuted \(a.id) skip")
+                            } else {
+                                NotifyCenter2.post(id: "low-\(a.id)-\(Int(u.resetsAt?.timeIntervalSince1970 ?? 0))",
+                                    title: "额度偏低",
+                                    body: "\(a.name) 的周额度只剩 \(Int(u.remaining.rounded()))%",
+                                    route: "usage",
+                                    category: NotifyCenter2.catLow,
+                                    account: a)
+                            }
                         }
                     }
                     store.saveUsage(a.id, u)
-                    snap = SnapshotAccount(name: a.name, percentUsed: u.percentUsed,
+                    UsageEngine.record(accountID: a.id, usage: u)
+                    remaining[a.id] = u.remaining
+                    snap = SnapshotAccount(id: a.id, name: a.name,
+                                           percentUsed: u.percentUsed,
                                            resetsAt: u.resetsAt?.timeIntervalSince1970,
                                            topupText: u.topupText,
                                            topupUsedPct: u.topupUsedPct,
                                            topupLeftShort: u.topupLeftShort)
+                case .signedOut, .noCookie:
+                    if !r.mirror.isEmpty {
+                        NotifyCenter2.post(id: "signedout-\(a.id)-\(UsageEngine.dayString())",
+                            title: "登录已过期",
+                            body: "\(a.name)：打开网页窗重新登录",
+                            route: "account:\(a.id)",
+                            category: NotifyCenter2.catSession,
+                            account: a)
+                    }
+                case .failed:
+                    break
                 }
+                let t = UsageEngine.todayUsage(accountID: a.id)
+                snap.todayUSD = t.usd; snap.todayPct = t.weeklyPct; snap.todayPoolTokens = t.poolTokens
                 snapAccounts.append(snap)
             }
-            _ = SharedSnapshot.write(QuotaSnapshot(accounts: snapAccounts,
-                                                   updatedAt: Date().timeIntervalSince1970))
+            _ = SharedSnapshot.write(QuotaSnapshot(
+                accounts: snapAccounts, updatedAt: Date().timeIntervalSince1970,
+                todayTotalUSD: UsageEngine.todayTotalUSD(),
+                last7USD: UsageEngine.lastDays(7).map { $0.totalUSD }))
             WidgetCenter.shared.reloadAllTimelines()
-            for n in notes { post(n) }
+            NotifyCenter2.digestCheck(accounts: store.accounts, remaining: remaining)
+            NotifyCenter2.prescheduleDigest(accounts: store.accounts, remaining: remaining)
+            QMLog.flush()
             task.setTaskCompleted(success: true)
         }
         task.expirationHandler = {
@@ -206,13 +296,295 @@ enum BackgroundRefresh {
             task.setTaskCompleted(success: false)
         }
     }
+}
 
-    private static func post(_ body: String) {
+
+// MARK: - notifications (v0.10.0 parity, v0.10.3 actions)
+//
+// Routes ride in userInfo["route"]: "usage" opens the usage /
+// digest page, "account:<id>" opens that account's web window,
+// "home" lands on the main list. Action buttons
+// (UNNotificationCategory): the "open" actions carry
+// .foreground (they exist to open a window/page); every other
+// action is handled in the background without bringing the app
+// forward. Timing honesty: BG wakes are system-scheduled, so
+// low/reset notices land at the first wake after the fact. The
+// daily digest is pre-scheduled for digestHour:00 on every
+// refresh (content as of that refresh, labelled 截至 HH:mm)
+// and replaced with fresher numbers whenever a later refresh
+// or BG wake happens before it fires — so it lands on time
+// even if the app is never woken that evening.
+
+enum NotifyCenter2 {
+    static let catSession = "qm.session"
+    static let catLow = "qm.low"
+    static let catDigest = "qm.digest"
+
+    static func registerCategories() {
+        let session = UNNotificationCategory(
+            identifier: catSession,
+            actions: [
+                UNNotificationAction(identifier: "session.open",
+                                     title: "打开重登", options: [.foreground]),
+                UNNotificationAction(identifier: "session.snooze",
+                                     title: "明天再提醒", options: []),
+            ],
+            intentIdentifiers: [], options: [])
+        let low = UNNotificationCategory(
+            identifier: catLow,
+            actions: [
+                UNNotificationAction(identifier: "low.muteWeek",
+                                     title: "本周静音", options: []),
+                UNNotificationAction(identifier: "low.snooze",
+                                     title: "稍后提醒", options: []),
+            ],
+            intentIdentifiers: [], options: [])
+        let digest = UNNotificationCategory(
+            identifier: catDigest,
+            actions: [
+                UNNotificationAction(identifier: "digest.open",
+                                     title: "打开", options: [.foreground]),
+                UNNotificationAction(identifier: "digest.off",
+                                     title: "关闭", options: []),
+            ],
+            intentIdentifiers: [], options: [])
+        UNUserNotificationCenter.current().setNotificationCategories(
+            [session, low, digest])
+    }
+
+    static func outcomeName(_ o: ClaudeOutcome) -> String {
+        switch o {
+        case .ok(let u): return "ok used=\(Int(u.percentUsed.rounded()))"
+        case .noCookie: return "noCookie"
+        case .signedOut: return "signedOut"
+        case .failed(let m): return "failed \(m)"
+        }
+    }
+
+    static func post(id: String, title: String, body: String, route: String,
+                     category: String? = nil, account: Account? = nil) {
         let content = UNMutableNotificationContent()
-        content.title = "额度环"
+        content.title = title
         content.body = body
         content.sound = .default
+        var info: [String: Any] = ["route": route]
+        if let account {
+            info["accountID"] = account.id
+            info["accountName"] = account.name
+        }
+        content.userInfo = info
+        if let category { content.categoryIdentifier = category }
         UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+            UNNotificationRequest(identifier: id, content: content, trigger: nil))
     }
+
+    /// Session ~7-day lifetime (Mac evidence 2026-12-08): remind
+    /// on day 6, tap (or 打开重登) goes straight to that
+    /// account's web window; 明天再提醒 re-arms for +24 h.
+    static func scheduleSessionReminder(account a: Account) {
+        let center = UNUserNotificationCenter.current()
+        let id = "session-\(a.id)"
+        center.removePendingNotificationRequests(withIdentifiers: [id])
+        let fire = Date().addingTimeInterval(6 * 86400)
+        let comps = Calendar.current.dateComponents(
+            [.year, .month, .day, .hour, .minute], from: fire)
+        let content = UNMutableNotificationContent()
+        content.title = "登录即将过期"
+        content.body = "\(a.name) 的登录约 7 天到期，打开网页窗重新登录可续上"
+        content.sound = .default
+        content.categoryIdentifier = catSession
+        content.userInfo = ["route": "account:\(a.id)",
+                            "accountID": a.id, "accountName": a.name]
+        center.add(UNNotificationRequest(
+            identifier: id, content: content,
+            trigger: UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)))
+    }
+
+    // MARK: low-quota mute (本周静音 action)
+
+    static func lowMuted(accountID: String) -> Bool {
+        UserDefaults.standard.double(forKey: "qmios_low_mute_until_" + accountID)
+            > Date().timeIntervalSince1970
+    }
+
+    static func muteLowForWeek(accountID: String) {
+        UserDefaults.standard.set(Date().timeIntervalSince1970 + 7 * 86400,
+                                  forKey: "qmios_low_mute_until_" + accountID)
+    }
+
+    // MARK: daily digest — pre-schedule + catch-up
+
+    private static let preschedDateKey = "qmios_digest_presched_date"
+    private static let preschedFireKey = "qmios_digest_presched_fire"
+
+    /// (Re)arm tonight's digestHour:00 digest from the latest
+    /// numbers. Called after every foreground refresh, BG wake
+    /// and backgrounding. No-op (and clears any pending one)
+    /// when the digest is off or tonight's hour has passed —
+    /// after the hour, digestCheck's immediate/catch-up post
+    /// is the path, and tomorrow's refresh re-arms.
+    static func prescheduleDigest(accounts: [Account], remaining: [String: Double]) {
+        let center = UNUserNotificationCenter.current()
+        let today = UsageEngine.dayString()
+        let id = "digest-presched-\(today)"
+        guard UsageEngine.digestOn else {
+            center.removePendingNotificationRequests(withIdentifiers: [id])
+            UserDefaults.standard.removeObject(forKey: preschedDateKey)
+            return
+        }
+        let cal = Calendar.current
+        guard let fire = cal.date(bySettingHour: UsageEngine.digestHour,
+                                  minute: 0, second: 0, of: Date()),
+              fire > Date() else {
+            return
+        }
+        guard let built = UsageEngine.digestBody(date: today, accounts: accounts,
+                                                 remaining: remaining) else {
+            QMLog.add("digestPresched skip no-data \(today)")
+            return
+        }
+        center.getNotificationSettings { s in
+            guard s.authorizationStatus == .authorized
+                    || s.authorizationStatus == .provisional else {
+                QMLog.add("digestPresched skip auth=\(s.authorizationStatus.rawValue)")
+                QMLog.flush()
+                return
+            }
+            let asOf = Date().formatted(date: .omitted, time: .shortened)
+            let content = UNMutableNotificationContent()
+            content.title = "每日小结 · 约 $\(UsageEngine.fmtUSD(built.totalUSD))"
+            content.body = built.body + "\n（截至 \(asOf)）"
+            content.sound = .default
+            content.categoryIdentifier = catDigest
+            content.userInfo = ["route": "usage", "digestDate": today]
+            let comps = cal.dateComponents([.year, .month, .day, .hour, .minute],
+                                           from: fire)
+            center.removePendingNotificationRequests(withIdentifiers: [id])
+            center.add(UNNotificationRequest(
+                identifier: id, content: content,
+                trigger: UNCalendarNotificationTrigger(dateMatching: comps,
+                                                       repeats: false))) { err in
+                QMLog.add("digestPresched \(today) fire=\(fire) err=\(err?.localizedDescription ?? "-")")
+                QMLog.flush()
+            }
+            UserDefaults.standard.set(today, forKey: preschedDateKey)
+            UserDefaults.standard.set(fire.timeIntervalSince1970, forKey: preschedFireKey)
+        }
+    }
+
+    static func digestCheck(accounts: [Account], remaining: [String: Double]) {
+        // If a pre-scheduled digest already fired, it WAS the
+        // digest: record history silently instead of posting a
+        // duplicate on the next open/wake.
+        if let pDate = UserDefaults.standard.string(forKey: preschedDateKey) {
+            let fire = UserDefaults.standard.double(forKey: preschedFireKey)
+            if fire > 0, Date().timeIntervalSince1970 >= fire,
+               !UsageEngine.digestHistory().contains(where: { $0.date == pDate }) {
+                _ = UsageEngine.makeDigest(date: pDate, accounts: accounts,
+                                           remaining: remaining)
+                QMLog.add("digest preschedDelivered \(pDate) historyOnly")
+                UserDefaults.standard.removeObject(forKey: preschedDateKey)
+            }
+        }
+        guard let date = UsageEngine.digestDueDate(),
+              let entry = UsageEngine.makeDigest(date: date, accounts: accounts,
+                                                 remaining: remaining) else { return }
+        post(id: "digest-\(date)",
+             title: "每日小结 · 约 $\(UsageEngine.fmtUSD(entry.totalUSD))",
+             body: entry.body, route: "usage", category: catDigest)
+        QMLog.add("digest sent \(date) total=\(UsageEngine.fmtUSD(entry.totalUSD))")
+    }
+
+    /// Background action handling (no .foreground actions land
+    /// here without opening the app).
+    static func handleAction(_ actionID: String, userInfo: [AnyHashable: Any],
+                             content: UNNotificationContent) {
+        let accountID = userInfo["accountID"] as? String ?? ""
+        let accountName = userInfo["accountName"] as? String ?? ""
+        switch actionID {
+        case "session.snooze":
+            let c = UNMutableNotificationContent()
+            c.title = content.title
+            c.body = content.body
+            c.sound = .default
+            c.categoryIdentifier = catSession
+            c.userInfo = content.userInfo
+            let comps = Calendar.current.dateComponents(
+                [.year, .month, .day, .hour, .minute],
+                from: Date().addingTimeInterval(86400))
+            UNUserNotificationCenter.current().add(UNNotificationRequest(
+                identifier: "session-\(accountID)-snooze-\(UsageEngine.dayString())",
+                content: c,
+                trigger: UNCalendarNotificationTrigger(dateMatching: comps,
+                                                       repeats: false)))
+            QMLog.add("notifAction session.snooze \(accountID) \(accountName) +24h")
+        case "low.muteWeek":
+            muteLowForWeek(accountID: accountID)
+            QMLog.add("notifAction low.muteWeek \(accountID) \(accountName)")
+        case "low.snooze":
+            let c = UNMutableNotificationContent()
+            c.title = content.title
+            c.body = content.body
+            c.sound = .default
+            c.categoryIdentifier = catLow
+            c.userInfo = content.userInfo
+            UNUserNotificationCenter.current().add(UNNotificationRequest(
+                identifier: "low-\(accountID)-snooze-\(Int(Date().timeIntervalSince1970))",
+                content: c,
+                trigger: UNTimeIntervalNotificationTrigger(
+                    timeInterval: 3 * 3600, repeats: false)))
+            QMLog.add("notifAction low.snooze \(accountID) \(accountName) +3h")
+        case "digest.off":
+            UsageEngine.digestOn = false
+            let today = UsageEngine.dayString()
+            UNUserNotificationCenter.current()
+                .removePendingNotificationRequests(
+                    withIdentifiers: ["digest-presched-\(today)"])
+            UserDefaults.standard.removeObject(forKey: preschedDateKey)
+            QMLog.add("notifAction digest.off")
+        default:
+            QMLog.add("notifAction unknown \(actionID)")
+        }
+        QMLog.flush()
+    }
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate,
+                         UNUserNotificationCenterDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        NotifyCenter2.registerCategories()
+        return true
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let content = response.notification.request.content
+        switch response.actionIdentifier {
+        case UNNotificationDefaultActionIdentifier, "session.open", "digest.open":
+            if let route = content.userInfo["route"] as? String {
+                UserDefaults.standard.set(route, forKey: "qmios_pending_route")
+                NotificationCenter.default.post(name: .qmRoute, object: route)
+            }
+        case UNNotificationDismissActionIdentifier:
+            break
+        default:
+            NotifyCenter2.handleAction(response.actionIdentifier,
+                                       userInfo: content.userInfo,
+                                       content: content)
+        }
+        completionHandler()
+    }
+}
+
+extension Notification.Name {
+    static let qmRoute = Notification.Name("qmios.route")
 }

@@ -13,6 +13,8 @@ struct ClaudeUsage {
     var topupText: String?
     var topupUsedPct: Double?
     var topupLeftShort: String?
+    var poolLeftTokens: Double?
+    var poolTotalTokens: Double?
     var identityName: String?
     var identityEmail: String?
     var remaining: Double { max(0, 100 - percentUsed) }
@@ -201,39 +203,70 @@ final class ClaudeClient {
         if signedOut(status: status) { return nil }
         guard status == 200 else { return "" }
         let paths = Array(chunkPaths(pageText).prefix(96))
-        return await discoverInChunks(paths: paths, index: 0, accumulated: "", cookie: cookie)
+        if paths.isEmpty {
+            QMLog.add("discover: no chunk paths in shell (\(pageText.count)B)")
+            QMLog.flush()
+        }
+        return await discoverInChunks(paths: paths, shellPaths: paths, index: 0, accumulated: "", cookie: cookie)
     }
 
-    private func discoverInChunks(paths: [String], index: Int, accumulated: String, cookie: String) async -> String? {
+    private func discoverInChunks(paths: [String], shellPaths: [String], index: Int, accumulated: String, cookie: String) async -> String? {
         if accumulated.count > 8 * 1024 * 1024 { return "" }
-        if index >= paths.count { return "" }
+        if index >= paths.count {
+            // v0.10.8 (= Mac dev110): settings module not located -
+            // still scan every shell chunk before giving up.
+            QMLog.add("discover: settings module not found in \(paths.count) chunks, scanning shell chunks")
+            QMLog.flush()
+            return await findActionID(paths: shellPaths, index: 0)
+        }
         let batch = Array(paths[index..<min(index + 8, paths.count)])
         let texts = await fetchChunks(batch)
         let text = accumulated + "\n" + texts.joined(separator: "\n")
         if let module = regexFirst("\\.A\\((\\d+)\\)\\.then\\(\\(\\{[^}]*Settings", in: text)?[1],
            let loader = regexFirst("[,{\\[]\(module),\\w+=>\\{\\w+\\.v\\(\\w+=>Promise\\.all\\(\\[([^\\]]*)", in: text)?[1] {
             let settingsPaths = Array(chunkPaths(loader).prefix(32))
-            return await findActionID(paths: settingsPaths, index: 0)
+            // v0.10.8 (2026-12-23 redeploy): the action id stopped
+            // being findable inside the settings chunks alone, so
+            // search settings chunks first, then every shell chunk.
+            var seen = Set(settingsPaths)
+            let all = settingsPaths + shellPaths.filter { seen.insert($0).inserted }
+            return await findActionID(paths: all, index: 0)
         }
-        return await discoverInChunks(paths: paths, index: index + 8, accumulated: text, cookie: cookie)
+        return await discoverInChunks(paths: paths, shellPaths: shellPaths, index: index + 8, accumulated: text, cookie: cookie)
     }
 
-    private func findActionID(paths: [String], index: Int) async -> String? {
-        if index >= paths.count { return "" }
+    private func findActionID(paths: [String], index: Int, nameHits: Int = 0, bytes: Int = 0) async -> String? {
+        if index >= paths.count {
+            QMLog.add("discover: action id not found chunks=\(paths.count) bytes=\(bytes) nameHits=\(nameHits)")
+            QMLog.flush()
+            return ""
+        }
         let batch = Array(paths[index..<min(index + 8, paths.count)])
         let texts = await fetchChunks(batch)
+        var hits = nameHits, total = bytes
         for body in texts {
+            total += body.count
+            hits += body.components(separatedBy: "fetchSubscriptionAction").count - 1
             if let id = regexFirst("\"([0-9a-f]{40,}),[^\"]{0,200}\"fetchSubscriptionAction\"", in: body)?[1] {
                 return id
             }
-            // Turbopack emit (2026-11-25): createServerReference("id",
-            // callServer, void 0, findSourceMapURL, "name") — the strict
-            // pattern cannot span it; loose fallback (probe-verified).
             if let id = regexFirst("\"([0-9a-f]{40,})\"[^;]{0,200}?fetchSubscriptionAction", in: body)?[1] {
                 return id
             }
+            // v0.10.8 looser fallbacks (Mac dev110): shorter id,
+            // wider span, name-before-id emit order.
+            if let id = regexFirst("\"([0-9a-f]{20,})\"[^;]{0,400}?fetchSubscriptionAction", in: body)?[1] {
+                QMLog.add("discover: action id via loose pattern")
+                QMLog.flush()
+                return id
+            }
+            if let id = regexFirst("fetchSubscriptionAction[^;]{0,400}?\"([0-9a-f]{20,})\"", in: body)?[1] {
+                QMLog.add("discover: action id via reversed pattern")
+                QMLog.flush()
+                return id
+            }
         }
-        return await findActionID(paths: paths, index: index + 8)
+        return await findActionID(paths: paths, index: index + 8, nameHits: hits, bytes: total)
     }
 
     private func post(actionID: String, cookie: String) async -> (Int, String) {
@@ -326,6 +359,8 @@ final class ClaudeClient {
                     ?? (fmtTokens(Int(bal * 25)) + " tokens left")
                 u.topupText = "\(sub["topupRowLabel"] as? String ?? "额外额度")：\(value)"
                 u.topupUsedPct = (1 - bal / tot) * 100
+                u.poolLeftTokens = bal * 25
+                u.poolTotalTokens = tot * 25
                 u.topupLeftShort = value.replacingOccurrences(of: " tokens left", with: "")
             }
             return u

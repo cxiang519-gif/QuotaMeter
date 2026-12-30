@@ -1,10 +1,13 @@
 import AppKit
+import CoreFoundation
 import ServiceManagement
 import UserNotifications
 import WebKit
 import IOKit
 import IOKit.ps
 import CoreWLAN
+import DiskArbitration
+import WidgetKit
 
 // QuotaMeter: tiny menu bar meter for Codex + Muse (muse.ai) quotas.
 // - Muse: POST muse.ai fetchSubscriptionAction with a manually pasted Cookie
@@ -99,6 +102,1821 @@ func saveClaudeAccounts(_ list: [QMClaudeAccount]) {
 
 func claudeCookieKey(_ id: String) -> String { "qm_cookie_" + id }
 
+/// Plan tier per account (dev80), stored like every other
+/// per-account setting under qm_claude_plan_<id>; default "free".
+/// Weekly token totals are the publicly reported figures
+/// (Dec 2026): Free ≈ 100M, Power ($20/mo) ≈ 500M,
+/// Maximum ($100/mo) ≈ 3B Muse tokens per week.
+func claudePlan(_ index: Int) -> String {
+    guard let id = claudeAccountID(at: index) else { return "free" }
+    let p = UserDefaults.standard.string(forKey: "qm_claude_plan_" + id) ?? "free"
+    return ["free", "power", "maximum"].contains(p) ? p : "free"
+}
+
+let claudePlanWeeklyTokens: [String: Double] = [
+    "free": 100_000_000, "power": 500_000_000, "maximum": 3_000_000_000,
+]
+
+/// Blended Muse Spark rate for digest estimates: official API
+/// prices $1.25/M input and $4.25/M output, weighted 80/20
+/// (agent traffic is input-heavy) = $1.85 per million tokens.
+let claudeBlendedUSDPerMillion = 1.85
+
+/// dev102: USD interval. The server gives no cache split, so the
+/// money figure is shown as a band: high end = blended rate above
+/// (0% cache), low end = 90% of input served from cache at the
+/// official $0.15/M cached-input price:
+/// 0.8*(0.1*1.25 + 0.9*0.15) + 0.2*4.25 = $1.058/M.
+let claudeCachedUSDPerMillion = 1.058
+
+/// "$lo–$hi" for a Claude estimate stored at the high (no-cache)
+/// rate; `exact` is money known precisely (Codex log cost) and
+/// rides both ends unchanged.
+func fmtMoneyRange(claudeHigh: Double, exact: Double = 0) -> String {
+    if claudeHigh < 0.005 { return fmtMoney(exact + claudeHigh) }
+    let lo = exact + claudeHigh * claudeCachedUSDPerMillion / claudeBlendedUSDPerMillion
+    return fmtMoney(lo) + "–" + fmtMoney(exact + claudeHigh)
+}
+
+/// One day's banked Muse consumption per account (dev80),
+/// persisted as a small JSON dict under kClaudeDailyKey.
+private let kClaudeDailyKey = "qm_claude_daily_v1"
+
+struct ClaudeDailyEntry {
+    var day = ""
+    var lastPct: Double? = nil
+    var lastPool: Double? = nil
+    var weekPct = 0.0
+    var poolTokens = 0.0
+    /// dev102: a reset crossing or pool grant inside a sampling
+    /// gap makes the day's total a lower bound, shown with "+".
+    var unknownGap = false
+}
+
+// MARK: - Panel visual language (dev84)
+//
+// The panels' actual look, distilled from their code: a popover
+// material backdrop; 11pt semibold secondary section heads; 11.5pt
+// body text; hairline separators; capsule tracks in tertiary label
+// colour with a saturated fill (teal healthy / orange / red, account
+// identity colours from kClaudePalette); rounded-full geometry
+// everywhere (6pt bars, ring gauges, pill buttons). The settings
+// window used to be a native form (white cards, native popups and
+// segmented controls) and read as a different app. These controls
+// keep the native behaviour — menus, keyboard, target/action — and
+// only replace the drawing with the panels' capsule language.
+
+enum QMPanelStyle {
+    static let accent = NSColor.systemTeal
+    /// dev85: the settings window sits on a stable solid ground in
+    /// the panels' dark key (light key in light mode), NOT popover
+    /// material — over a large window the material turned into an
+    /// uneven wallpaper gradient that destroyed text contrast.
+    /// Style unity comes from the cards/capsules/colours, not from
+    /// seeing the wallpaper through the window.
+    static var windowBackground: NSColor {
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(srgbRed: 0.110, green: 0.118, blue: 0.133, alpha: 1)
+                : NSColor(srgbRed: 0.949, green: 0.953, blue: 0.961, alpha: 1)
+        }
+    }
+    /// dev85: secondary/tertiary text brightened well past the
+    /// system label alphas, which read as washed-out grey on the
+    /// card fills (legend, axis, dates, summary details).
+    /// dev86: label-derived colours as true dynamic colours.
+    /// NSColor.labelColor.withAlphaComponent resolves against the
+    /// appearance at creation time and freezes — a window built
+    /// in dark mode kept white secondary text after switching to
+    /// light (offscreen render evidence). NSColor(name:) with an
+    /// appearance provider re-resolves on every appearance change.
+    private static func dyn(dark: NSColor, light: NSColor) -> NSColor {
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        }
+    }
+    static var secondaryText: NSColor {
+        dyn(dark: NSColor.white.withAlphaComponent(0.74),
+            light: NSColor.black.withAlphaComponent(0.68))
+    }
+    static var tertiaryText: NSColor {
+        dyn(dark: NSColor.white.withAlphaComponent(0.58),
+            light: NSColor.black.withAlphaComponent(0.50))
+    }
+    static var cardFill: NSColor {
+        dyn(dark: NSColor.white.withAlphaComponent(0.055),
+            light: NSColor.black.withAlphaComponent(0.045))
+    }
+    static var cardBorder: NSColor {
+        dyn(dark: NSColor.white.withAlphaComponent(0.14),
+            light: NSColor.black.withAlphaComponent(0.12))
+    }
+    static var controlFill: NSColor {
+        dyn(dark: NSColor.white.withAlphaComponent(0.10),
+            light: NSColor.black.withAlphaComponent(0.07))
+    }
+    static var controlFillHighlighted: NSColor {
+        dyn(dark: NSColor.white.withAlphaComponent(0.17),
+            light: NSColor.black.withAlphaComponent(0.12))
+    }
+    static var trackFill: NSColor {
+        dyn(dark: NSColor.white.withAlphaComponent(0.20),
+            light: NSColor.black.withAlphaComponent(0.16))
+    }
+    static var insetFill: NSColor {
+        dyn(dark: NSColor.white.withAlphaComponent(0.08),
+            light: NSColor.black.withAlphaComponent(0.06))
+    }
+    /// dev86: sidebar ground a half-step away from the content
+    /// ground, the way Codex/ChatGPT settings separate navigation
+    /// from the page — solid colours, no material gradient.
+    static var sidebarBackground: NSColor {
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(srgbRed: 0.082, green: 0.086, blue: 0.098, alpha: 1)
+                : NSColor(srgbRed: 0.918, green: 0.925, blue: 0.937, alpha: 1)
+        }
+    }
+    static let cardCorner: CGFloat = 14
+    static let controlHeight: CGFloat = 28
+}
+
+/// Solid settings-window backdrop (dev85). A plain layer-backed
+/// view repainting on appearance change, so the ground colour is
+/// identical edge to edge and scrolling never shimmers over a
+/// blurred wallpaper.
+private final class QMSettingsBackdropView: NSView {
+    var fillColor: NSColor = QMPanelStyle.windowBackground
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.backgroundColor = fillColor.cgColor
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        layer?.setNeedsDisplay()
+    }
+}
+
+private func qmCapsule(_ rect: NSRect, fill: NSColor, border: NSColor? = nil, lineWidth: CGFloat = 0.5) {
+    let path = NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
+    fill.setFill()
+    path.fill()
+    if let border {
+        border.setStroke()
+        path.lineWidth = lineWidth
+        path.stroke()
+    }
+}
+
+private func qmFocusRing(_ rect: NSRect) {
+    let path = NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1),
+                            xRadius: rect.height / 2, yRadius: rect.height / 2)
+    QMPanelStyle.accent.withAlphaComponent(0.75).setStroke()
+    path.lineWidth = 1.5
+    path.stroke()
+}
+
+/// Pill button in the panels' capsule language. Native NSButton
+/// behaviour (click, keyboard, target/action) is untouched; only
+/// the bezel is replaced.
+final class QMPanelButton: NSButton {
+    enum Kind { case normal, accent, danger, ghost }
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        contentTintColor = .labelColor
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        contentTintColor = .labelColor
+    }
+    var kind: Kind = .normal {
+        didSet {
+            switch kind {
+            case .accent: contentTintColor = .white
+            case .danger: contentTintColor = .systemRed
+            case .ghost: contentTintColor = QMPanelStyle.accent
+            case .normal: contentTintColor = .labelColor
+            }
+            needsDisplay = true
+        }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let w = (title as NSString).size(withAttributes: [.font: font ?? NSFont.systemFont(ofSize: 11.5)]).width
+        return NSSize(width: ceil(w) + 26, height: QMPanelStyle.controlHeight)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let highlighted = cell?.isHighlighted ?? false
+        let fill: NSColor
+        switch kind {
+        case .accent:
+            fill = QMPanelStyle.accent.withAlphaComponent(highlighted ? 0.78 : 0.95)
+        case .danger:
+            fill = NSColor.systemRed.withAlphaComponent(highlighted ? 0.22 : 0.13)
+        case .ghost:
+            fill = highlighted ? QMPanelStyle.controlFillHighlighted : QMPanelStyle.cardFill
+        case .normal:
+            fill = highlighted ? QMPanelStyle.controlFillHighlighted : QMPanelStyle.controlFill
+        }
+        qmCapsule(bounds.insetBy(dx: 0.5, dy: 0.5), fill: fill,
+                  border: kind == .ghost ? QMPanelStyle.accent.withAlphaComponent(0.45) : QMPanelStyle.cardBorder)
+        if !isEnabled { NSGraphicsContext.current?.cgContext.setAlpha(0.45) }
+        super.draw(dirtyRect)
+        if window?.firstResponder === self { qmFocusRing(bounds) }
+    }
+}
+
+/// Pop-up button drawn as a panel pill with a chevron. The menu,
+/// keyboard handling and selection all stay native NSPopUpButton.
+final class QMPanelPopUpButton: NSPopUpButton {
+    override var intrinsicContentSize: NSSize {
+        let t = titleOfSelectedItem ?? title
+        let w = (t as NSString).size(withAttributes: [.font: font ?? NSFont.systemFont(ofSize: 11.5)]).width
+        return NSSize(width: ceil(w) + 38, height: QMPanelStyle.controlHeight)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let highlighted = cell?.isHighlighted ?? false
+        qmCapsule(bounds.insetBy(dx: 0.5, dy: 0.5),
+                  fill: highlighted ? QMPanelStyle.controlFillHighlighted : QMPanelStyle.controlFill,
+                  border: QMPanelStyle.cardBorder)
+        let alpha: CGFloat = isEnabled ? 1 : 0.45
+        let title = titleOfSelectedItem ?? self.title
+        let ps = NSMutableParagraphStyle()
+        ps.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font ?? NSFont.systemFont(ofSize: 11.5),
+            .foregroundColor: NSColor.labelColor.withAlphaComponent(alpha),
+            .paragraphStyle: ps,
+        ]
+        let textRect = NSRect(x: bounds.minX + 11, y: bounds.minY,
+                              width: max(0, bounds.width - 30), height: bounds.height)
+        let th = (title as NSString).size(withAttributes: attrs).height
+        (title as NSString).draw(in: NSRect(x: textRect.minX, y: bounds.midY - th / 2,
+                                            width: textRect.width, height: th),
+                                 withAttributes: attrs)
+        // Chevron, drawn like the panels' small glyphs.
+        let cx = bounds.maxX - 13
+        let cy = bounds.midY
+        let chev = NSBezierPath()
+        chev.move(to: NSPoint(x: cx - 3.5, y: cy + 1.8))
+        chev.line(to: NSPoint(x: cx, y: cy - 1.8))
+        chev.line(to: NSPoint(x: cx + 3.5, y: cy + 1.8))
+        chev.lineWidth = 1.6
+        chev.lineCapStyle = .round
+        chev.lineJoinStyle = .round
+        NSColor.secondaryLabelColor.withAlphaComponent(alpha).setStroke()
+        chev.stroke()
+        if window?.firstResponder === self { qmFocusRing(bounds) }
+    }
+}
+
+/// Segmented control as a capsule track with a saturated selected
+/// pill — the BarView track/fill pairing, applied to a selector.
+/// Click and keyboard behaviour stay native.
+final class QMPanelSegmentedControl: NSSegmentedControl {
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: max(124, CGFloat(segmentCount) * 68), height: QMPanelStyle.controlHeight)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        qmCapsule(bounds.insetBy(dx: 0.5, dy: 0.5), fill: QMPanelStyle.trackFill,
+                  border: QMPanelStyle.cardBorder)
+        guard segmentCount > 0 else { return }
+        let segW = bounds.width / CGFloat(segmentCount)
+        for i in 0..<segmentCount {
+            let rect = NSRect(x: bounds.minX + segW * CGFloat(i), y: bounds.minY,
+                              width: segW, height: bounds.height)
+            let selected = i == selectedSegment
+            if selected {
+                qmCapsule(rect.insetBy(dx: 2, dy: 2), fill: QMPanelStyle.accent)
+            }
+            let label = label(forSegment: i) ?? ""
+            let enabled = isEnabled && isEnabled(forSegment: i)
+            let ps = NSMutableParagraphStyle()
+            ps.alignment = .center
+            ps.lineBreakMode = .byTruncatingTail
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font ?? NSFont.systemFont(ofSize: 11.5),
+                .foregroundColor: (selected ? NSColor.white : NSColor.labelColor)
+                    .withAlphaComponent(enabled ? 1 : 0.4),
+                .paragraphStyle: ps,
+            ]
+            let th = (label as NSString).size(withAttributes: attrs).height
+            (label as NSString).draw(in: NSRect(x: rect.minX + 4, y: bounds.midY - th / 2,
+                                                width: rect.width - 8, height: th),
+                                     withAttributes: attrs)
+        }
+        if window?.firstResponder === self { qmFocusRing(bounds) }
+    }
+}
+
+/// Switch drawn as the panels' capsule track with a white knob.
+/// dev85: this used to subclass NSSwitch and override draw, but
+/// NSSwitch draws through its own internal layer tree and never
+/// called the override — ON switches kept the native grey track
+/// (screenshot evidence). A plain NSControl with its own state,
+/// click and keyboard handling is the only way the drawing is
+/// actually ours. Call sites only use state/target/action.
+final class QMPanelSwitch: NSControl {
+    var state: NSControl.StateValue = .off {
+        didSet {
+            needsDisplay = true
+            setAccessibilityValue(state == .on ? 1 : 0)
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setAccessibilityRole(.checkBox)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 40, height: 22) }
+    override var acceptsFirstResponder: Bool { isEnabled }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        state = state == .on ? .off : .on
+        sendAction(action, to: target)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if isEnabled, event.charactersIgnoringModifiers == " "
+            || event.charactersIgnoringModifiers == "\r" {
+            state = state == .on ? .off : .on
+            sendAction(action, to: target)
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let on = state == .on
+        let alpha: CGFloat = isEnabled ? 1 : 0.45
+        if !isEnabled { NSGraphicsContext.current?.cgContext.setAlpha(alpha) }
+        qmCapsule(bounds.insetBy(dx: 0.5, dy: 0.5),
+                  fill: on ? QMPanelStyle.accent : QMPanelStyle.trackFill,
+                  border: QMPanelStyle.cardBorder)
+        let d = bounds.height - 4
+        let knobX = on ? bounds.maxX - d - 2 : bounds.minX + 2
+        let knob = NSRect(x: knobX, y: bounds.minY + 2, width: d, height: d)
+        NSGraphicsContext.saveGraphicsState()
+        if !isEnabled { NSGraphicsContext.current?.cgContext.setAlpha(alpha) }
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.25)
+        shadow.shadowBlurRadius = 2
+        shadow.shadowOffset = NSSize(width: 0, height: -0.5)
+        shadow.set()
+        NSColor.white.setFill()
+        let knobPath = NSBezierPath(ovalIn: knob)
+        knobPath.fill()
+        QMPanelStyle.cardBorder.setStroke()
+        knobPath.lineWidth = 0.5
+        knobPath.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+        if window?.firstResponder === self { qmFocusRing(bounds) }
+    }
+}
+
+private final class QMPanelTextFieldCell: NSTextFieldCell {
+    /// dev85: centre the text vertically in the 24pt pill. The
+    /// stock cell top-aligns in a taller-than-font frame, which
+    /// clipped the top of the threshold digit against the pill
+    /// edge (and left the name field sitting high).
+    override func drawingRect(forBounds rect: NSRect) -> NSRect {
+        let f = font ?? NSFont.systemFont(ofSize: 11.5)
+        let textH = ceil(f.ascender - f.descender + f.leading)
+        let dy = max(0, (rect.height - textH) / 2)
+        return super.drawingRect(forBounds: rect.insetBy(dx: 9, dy: dy))
+    }
+    override func edit(withFrame rect: NSRect, in controlView: NSView,
+                       editor textObj: NSText, delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: drawingRect(forBounds: rect), in: controlView,
+                   editor: textObj, delegate: delegate, event: event)
+    }
+    override func select(withFrame rect: NSRect, in controlView: NSView,
+                         editor textObj: NSText, delegate: Any?,
+                         start selStart: Int, length selLength: Int) {
+        super.select(withFrame: drawingRect(forBounds: rect), in: controlView,
+                     editor: textObj, delegate: delegate,
+                     start: selStart, length: selLength)
+    }
+}
+
+/// Text field as an inset pill well, matching the card insets.
+/// Editing, placeholder and keyboard behaviour stay native.
+final class QMPanelTextField: NSTextField {
+    override class var cellClass: AnyClass? {
+        get { QMPanelTextFieldCell.self }
+        set { }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        var s = super.intrinsicContentSize
+        s.height = QMPanelStyle.controlHeight
+        return s
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let editing = currentEditor() != nil
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        QMPanelStyle.insetFill.setFill()
+        path.fill()
+        (editing ? QMPanelStyle.accent.withAlphaComponent(0.8) : QMPanelStyle.cardBorder).setStroke()
+        path.lineWidth = editing ? 1.2 : 0.5
+        path.stroke()
+        super.draw(dirtyRect)
+    }
+}
+
+/// Sidebar navigation item for the settings window (dev86),
+/// modelled on the Codex/ChatGPT settings sidebar: a quiet row
+/// with a symbol and label, selected state as a soft filled
+/// rounded rect — no capsule, no saturated colour.
+final class QMSettingsNavButton: NSButton {
+    var isSelectedItem = false { didSet { needsDisplay = true } }
+    private let symbolName: String
+    init(title: String, symbol: String, target: AnyObject?, action: Selector?) {
+        self.symbolName = symbol
+        super.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+        isBordered = false
+        font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        setButtonType(.momentaryChange)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override var intrinsicContentSize: NSSize { NSSize(width: 148, height: 32) }
+    override func draw(_ dirtyRect: NSRect) {
+        let highlighted = cell?.isHighlighted ?? false
+        if isSelectedItem || highlighted {
+            let fill = NSColor.labelColor
+                .withAlphaComponent(isSelectedItem ? 0.14 : 0.07)
+            fill.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                         xRadius: 8, yRadius: 8).fill()
+        }
+        let tint = isSelectedItem ? NSColor.labelColor : QMPanelStyle.secondaryText
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: title) {
+            // dev86 fix: the first cut tinted through an
+            // NSImage(size:flipped:false) drawing handler and
+            // every glyph came out upside down (chart bars
+            // hanging, heads down). Palette configuration tints
+            // at render time with no intermediate image, and
+            // respectFlipped keeps the glyph upright whatever
+            // coordinate system the button ends up in.
+            let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
+            let sized = img.withSymbolConfiguration(cfg) ?? img
+            let sz = sized.size
+            sized.draw(in: NSRect(x: bounds.minX + 10, y: bounds.midY - sz.height / 2,
+                                  width: sz.width, height: sz.height),
+                       from: .zero, operation: .sourceOver, fraction: 1,
+                       respectFlipped: true, hints: nil)
+        }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font ?? NSFont.systemFont(ofSize: 12.5, weight: .medium),
+            .foregroundColor: tint,
+        ]
+        let th = (title as NSString).size(withAttributes: attrs).height
+        (title as NSString).draw(
+            in: NSRect(x: bounds.minX + 36, y: bounds.midY - th / 2,
+                       width: bounds.width - 44, height: th),
+            withAttributes: attrs)
+        if window?.firstResponder === self { qmFocusRing(bounds) }
+    }
+}
+
+/// Flipped plain container used as a scroll document view.
+/// dev86 layout root fix: the settings document used to be the
+/// content stack itself, inset from the clip view by constraints
+/// (leading+20, width=clip-40). NSScrollView treats the document
+/// frame origin as the scroll origin, so the 20pt leading inset
+/// was consumed as scroll offset — content sat flush against the
+/// left window edge (section dots clipped) with ~38pt of empty
+/// space on the right (user screenshot, dev85). A full-width
+/// document container whose origin is (0,0), with the padded
+/// stack pinned inside it, makes the margins real.
+final class QMFlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Thin proportion bar under a breakdown row (dev86): the
+/// Codex analytics breakdowns show share, not just totals.
+final class QMProportionBarView: NSView {
+    var fraction: CGFloat = 0 { didSet { needsDisplay = true } }
+    var barColor: NSColor = QMPanelStyle.accent { didSet { needsDisplay = true } }
+    override var intrinsicContentSize: NSSize { NSSize(width: 10, height: 5) }
+    override func draw(_ dirtyRect: NSRect) {
+        QMPanelStyle.trackFill.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 2.5, yRadius: 2.5).fill()
+        let w = bounds.width * min(max(fraction, 0), 1)
+        if w > 0 {
+            barColor.setFill()
+            NSBezierPath(roundedRect: NSRect(x: bounds.minX, y: bounds.minY,
+                                             width: max(w, 5), height: bounds.height),
+                         xRadius: 2.5, yRadius: 2.5).fill()
+        }
+    }
+}
+
+// MARK: - Daily usage records + digest history (dev84)
+//
+// One store per concern, shared by the Codex panel and the settings
+// window so both faces read the same data:
+//   qm_digest_history_v1  sent digests (date + full body, 30 days)
+//   qm_daily_usage_v1     per-day usage rows (90 days): each Muse
+//                         account's banked weekly %, pool tokens and
+//                         estimated USD, plus Codex tokens/USD from
+//                         the local session logs. Today's row rides
+//                         the existing fetch paths (changed-only,
+//                         throttled writes; no new timers), past days
+//                         backfill from the digest history text and
+//                         from CodexStats' per-day log parse.
+
+private let kDigestHistoryKey = "qm_digest_history_v1"
+private let kDailyUsageKey = "qm_daily_usage_v1"
+
+func qmDayString(_ date: Date = Date()) -> String {
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    df.dateFormat = "yyyy-MM-dd"
+    return df.string(from: date)
+}
+
+func qmDate(forDay day: String) -> Date? {
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    df.dateFormat = "yyyy-MM-dd"
+    return df.date(from: day)
+}
+
+/// Current display name for a roster account (custom name or the
+/// positional default), shared by panel, digest and settings.
+func claudeAccountDisplayName(_ index: Int) -> String {
+    if let id = claudeAccountID(at: index) {
+        let s = (UserDefaults.standard.string(forKey: "qm_claude_name_" + id) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.isEmpty { return s }
+    }
+    return L("账号 %d", index + 1)
+}
+
+// MARK: Digest history store
+
+func loadDigestHistoryEntries() -> [[String: String]] {
+    if let data = UserDefaults.standard.data(forKey: kDigestHistoryKey),
+       let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: String]] {
+        return raw
+    }
+    // First run: seed from the app's own log, where checkDigest has
+    // always left "digest sent: part | part | ..." lines (dev81).
+    var seeded: [[String: String]] = []
+    let logURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/quotameter.log")
+    if let text = try? String(contentsOf: logURL, encoding: .utf8) {
+        for line in text.split(separator: "\n") {
+            guard line.hasPrefix("["), line.count > 22,
+                  let r = line.range(of: "] digest sent: ") else { continue }
+            let day = String(line.dropFirst().prefix(10))
+            let body = line[r.upperBound...]
+                .components(separatedBy: " | ").joined(separator: "\n")
+            seeded.append(["day": day, "body": body])
+        }
+    }
+    var seen = Set<String>()
+    seeded = seeded.reversed().filter { seen.insert($0["day"] ?? "").inserted }
+    seeded = Array(seeded.prefix(30))
+    saveDigestHistoryEntries(seeded)
+    logLine("digest history seeded from log: \(seeded.count) entries")
+    return seeded
+}
+
+func saveDigestHistoryEntries(_ h: [[String: String]]) {
+    if let data = try? JSONSerialization.data(withJSONObject: h) {
+        UserDefaults.standard.set(data, forKey: kDigestHistoryKey)
+    }
+}
+
+/// Post a user notification from anywhere (the settings window's
+/// test button shares the AppDelegate's idiom). The identifier
+/// prefix is what didReceive routes on.
+func qmSendNotification(id: String, title: String, body: String) {
+    let content = UNMutableNotificationContent()
+    content.title = title
+    content.body = body
+    content.sound = .default
+    let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+    UNUserNotificationCenter.current().add(req) { err in
+        if let err = err { logLine("notify failed: \(err.localizedDescription)") }
+    }
+    logLine("notify: \(title) — \(body)")
+}
+
+/// The history as one selectable text block, newest first — kept
+/// as the raw-text fallback inside each digest card.
+func digestHistoryAttributedText(fontSize: CGFloat) -> NSAttributedString {
+    let h = loadDigestHistoryEntries()
+    let text = h.isEmpty
+        ? L("暂无小结记录")
+        : h.map { "\($0["day"] ?? "")\n\($0["body"] ?? "")" }.joined(separator: "\n\n")
+    return NSAttributedString(string: text, attributes: [
+        .font: NSFont.systemFont(ofSize: fontSize),
+        .foregroundColor: QMPanelStyle.secondaryText,
+    ])
+}
+
+// MARK: Digest history cards (dev86)
+//
+// The history used to be one plain-text block in both the panel
+// and the settings window. Each sent digest is now a card —
+// date + total, one row per account (identity dot, consumption,
+// money), a Codex row — the same visual language as the usage
+// dashboard. Data comes from qm_daily_usage_v1 where it exists;
+// older digests are parsed from their stored body to fill the
+// gaps (remaining %, accounts with no structured row). Anything
+// unparseable keeps its raw body, folded behind an 原文 toggle.
+
+struct DigestCardRow {
+    var name: String
+    var detail: String
+    var cost: Double?
+    var color: NSColor
+}
+
+struct DigestCardData {
+    var day: String
+    var total: Double?
+    var rows: [DigestCardRow] = []
+    var codexDetail: String?
+    var codexCost: Double?
+    var body: String
+    var parsed: Bool { total != nil || !rows.isEmpty || codexDetail != nil }
+}
+
+func digestCardDataList() -> [DigestCardData] {
+    let usage = loadDailyUsage()
+    return loadDigestHistoryEntries()
+        .sorted { ($0["day"] ?? "") > ($1["day"] ?? "") }
+        .map { entry in
+        let day = entry["day"] ?? ""
+        let body = entry["body"] ?? ""
+        var card = DigestCardData(day: day, total: nil, body: body)
+        // Parse the stored body (dev80/dev81 formats).
+        var parsedTotal: Double? = nil
+        var parsedRows: [String: (detail: String, cost: Double?, remaining: Int?)] = [:]
+        var parsedCodex: (tokens: Int, cost: Double)? = nil
+        var extras: [String] = []
+        for line in body.split(separator: "\n").map(String.init) {
+            if line.hasPrefix(L("今日共约")) || line.contains("$"), parsedTotal == nil,
+               !line.hasPrefix("Muse "), !line.hasPrefix("Claude "),
+               !line.hasPrefix("Codex ") {
+                if let g = regexFirst(#"\$([0-9]+(?:\.[0-9]+)?)"#, in: line) {
+                    parsedTotal = Double(g[1])
+                }
+                continue
+            }
+            if line.hasPrefix("Codex ") {
+                if let g = regexFirst(#"([0-9]+(?:\.[0-9]+)?)([KMB])? tokens · \$([0-9]+(?:\.[0-9]+)?)"#, in: line) {
+                    parsedCodex = (Int(dailyUsageTokenValue(g[1], g[2]).rounded()),
+                                   Double(g[3]) ?? 0)
+                }
+                continue
+            }
+            if line.contains(L("剩")) && !line.hasPrefix("Muse ")
+                && !line.hasPrefix("Claude ") {
+                extras.append(line) // 5 小时剩 / 周剩
+                continue
+            }
+            guard line.hasPrefix("Muse ") || line.hasPrefix("Claude ") else { continue }
+            let rest = String(line.dropFirst(line.hasPrefix("Muse ") ? 5 : 7))
+            var name = ""
+            for i in claudeAccounts().indices {
+                let full = claudeAccountDisplayName(i)
+                if rest.hasPrefix(full) { name = full; break }
+            }
+            guard !name.isEmpty else { continue } // roster only, no phantom rows
+            var tail = String(rest.dropFirst(name.count))
+                .trimmingCharacters(in: .whitespaces)
+            if tail.hasPrefix(":") || tail.hasPrefix("：") {
+                tail = String(tail.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            let cost = regexFirst(#"\$([0-9]+(?:\.[0-9]+)?)"#, in: tail)
+                .flatMap { Double($0[1]) }
+            let remaining = regexFirst(#"剩\s*([0-9]+)%"#, in: tail)
+                .flatMap { Int($0[1]) }
+            // Detail = consumption segments, money segment dropped
+            // (it gets its own right-aligned column).
+            var segs = tail.components(separatedBy: " · ")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.contains("$") }
+            if segs.isEmpty, let r = remaining { segs = [L("剩 %d%%", r)] }
+            parsedRows[name] = (segs.joined(separator: " · "), cost, remaining)
+        }
+        // Structured rows win; parsed fills what they lack.
+        let dayUsage = usage[day]
+        var structuredSum = 0.0
+        var anyStructuredCost = false
+        for i in claudeAccounts().indices {
+            let name = claudeAccountDisplayName(i)
+            let structured = claudeAccountID(at: i).flatMap { dayUsage?.claude[$0] }
+            let parsed = parsedRows[name]
+            guard structured != nil || parsed != nil else { continue }
+            var detail = ""
+            var cost: Double? = nil
+            if let u = structured {
+                var parts: [String] = []
+                if let w = u.weekPct, w > 0 {
+                    let wkTokens = w / 100 * (claudePlanWeeklyTokens[claudePlan(i)] ?? 100_000_000)
+                    parts.append(L("今日用 %@ ≈%@", fmtPct(w), fmtTokens(Int(wkTokens))))
+                    if let pool = u.poolTokens, pool > 0 {
+                        parts.append(L("池 ≈%@", fmtTokens(Int(pool))))
+                    }
+                } else if let pool = u.poolTokens, pool > 0 {
+                    parts.append(L("今日池 ≈%@", fmtTokens(Int(pool))))
+                }
+                detail = parts.joined(separator: " · ")
+                cost = u.cost
+                if let c = cost { structuredSum += c; anyStructuredCost = true }
+            }
+            if detail.isEmpty { detail = parsed?.detail ?? "" }
+            else if let r = parsed?.remaining, !detail.contains(L("剩")) {
+                detail += " · " + L("剩 %d%%", r)
+            }
+            if cost == nil { cost = parsed?.cost }
+            if detail.isEmpty && cost != nil { detail = L("消耗未知") }
+            card.rows.append(DigestCardRow(
+                name: name, detail: detail, cost: cost,
+                color: kClaudePalette[i % kClaudePalette.count]))
+        }
+        if let c = dayUsage?.codex, c.tokens != nil || c.cost != nil {
+            card.codexDetail = "\(fmtTokens(c.tokens ?? 0)) tokens"
+            card.codexCost = c.cost
+            if let cc = c.cost { structuredSum += cc; anyStructuredCost = true }
+        } else if let pc = parsedCodex {
+            card.codexDetail = "\(fmtTokens(pc.tokens)) tokens"
+            card.codexCost = pc.cost
+        }
+        if !extras.isEmpty {
+            let extra = extras.joined(separator: " · ")
+            card.codexDetail = card.codexDetail.map { $0 + " · " + extra } ?? extra
+        }
+        card.total = parsedTotal ?? (anyStructuredCost ? structuredSum : nil)
+        return card
+    }
+}
+
+/// Card container in the panels' language, usable from both the
+/// settings window and the Codex panel (the settings controller's
+/// ThemedCard is private to it).
+final class QMCardView: NSView {
+    var fillColor: NSColor = QMPanelStyle.cardFill
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        guard let layer = layer else { return }
+        layer.cornerRadius = QMPanelStyle.cardCorner
+        layer.backgroundColor = fillColor.cgColor
+        layer.borderWidth = 0.5
+        layer.borderColor = QMPanelStyle.cardBorder.cgColor
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+        layer?.setNeedsDisplay()
+    }
+}
+
+/// Button with a closure action, for per-card 原文 toggles.
+final class QMClosureButton: NSButton {
+    var onClick: (() -> Void)?
+    init(title: String) {
+        super.init(frame: .zero)
+        self.title = title
+        isBordered = false
+        target = self
+        action = #selector(fire)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    @objc private func fire() { onClick?() }
+    override func draw(_ dirtyRect: NSRect) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font ?? NSFont.systemFont(ofSize: 11),
+            .foregroundColor: QMPanelStyle.secondaryText,
+        ]
+        (title as NSString).draw(
+            in: NSRect(x: bounds.minX, y: bounds.midY - (title as NSString).size(withAttributes: attrs).height / 2,
+                       width: bounds.width, height: (title as NSString).size(withAttributes: attrs).height),
+            withAttributes: attrs)
+    }
+}
+
+/// One digest as a card. `compact` is the Codex panel's 238pt
+/// column; the settings window gets the roomier cut.
+func digestCardView(_ card: DigestCardData, compact: Bool) -> NSView {
+    let padH: CGFloat = compact ? 10 : 16
+    let padV: CGFloat = compact ? 9 : 14
+    let inner = NSStackView()
+    inner.orientation = .vertical
+    inner.alignment = .leading
+    inner.spacing = compact ? 5 : 7
+    inner.translatesAutoresizingMaskIntoConstraints = false
+
+    func gap() -> NSView {
+        let g = NSView()
+        g.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        g.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return g
+    }
+    func row(_ views: [NSView]) -> NSStackView {
+        let r = NSStackView(views: views)
+        r.orientation = .horizontal
+        r.alignment = .centerY
+        r.spacing = 7
+        return r
+    }
+    // Header: date left, the day's total as the big number right.
+    let date = NSTextField(labelWithString: card.day)
+    date.font = NSFont.systemFont(ofSize: compact ? 11.5 : 13, weight: .semibold)
+    let total = NSTextField(labelWithString: card.total.map(fmtMoney) ?? "—")
+    total.font = NSFont.monospacedDigitSystemFont(ofSize: compact ? 13 : 17, weight: .semibold)
+    total.alignment = .right
+    inner.addArrangedSubview(row([date, gap(), total]))
+
+    func accountRow(name: String, detail: String, cost: Double?, color: NSColor) -> NSStackView {
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3.5
+        dot.layer?.backgroundColor = color.cgColor
+        dot.widthAnchor.constraint(equalToConstant: 7).isActive = true
+        dot.heightAnchor.constraint(equalToConstant: 7).isActive = true
+        let nameL = NSTextField(labelWithString: name)
+        nameL.font = NSFont.systemFont(ofSize: compact ? 11.5 : 12.5)
+        nameL.lineBreakMode = .byTruncatingTail
+        nameL.widthAnchor.constraint(equalToConstant: compact ? 58 : 92).isActive = true
+        nameL.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let detailL = NSTextField(labelWithString: detail)
+        detailL.font = NSFont.monospacedDigitSystemFont(ofSize: compact ? 10.5 : 11.5, weight: .regular)
+        detailL.textColor = QMPanelStyle.secondaryText
+        detailL.lineBreakMode = .byTruncatingTail
+        detailL.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let costL = NSTextField(labelWithString: cost.map(fmtMoney) ?? "—")
+        costL.font = NSFont.monospacedDigitSystemFont(ofSize: compact ? 11.5 : 12.5, weight: .semibold)
+        costL.alignment = .right
+        if cost == nil { costL.textColor = QMPanelStyle.tertiaryText }
+        return row([dot, nameL, detailL, gap(), costL])
+    }
+    for r in card.rows {
+        inner.addArrangedSubview(accountRow(name: r.name, detail: r.detail,
+                                            cost: r.cost, color: r.color))
+    }
+    if let cd = card.codexDetail {
+        inner.addArrangedSubview(accountRow(name: "Codex", detail: cd,
+                                            cost: card.codexCost, color: .systemTeal))
+    }
+    // Raw body, folded; shown outright when nothing parsed.
+    let raw = NSTextField(wrappingLabelWithString: card.body)
+    raw.font = NSFont.systemFont(ofSize: compact ? 10.5 : 11)
+    raw.textColor = QMPanelStyle.secondaryText
+    raw.isSelectable = true
+    raw.isHidden = card.parsed
+    if card.parsed {
+        let toggle = QMClosureButton(title: "▸ " + L("原文"))
+        toggle.font = NSFont.systemFont(ofSize: compact ? 10.5 : 11)
+        toggle.onClick = { [weak raw, weak toggle] in
+            guard let raw = raw, let toggle = toggle else { return }
+            raw.isHidden.toggle()
+            toggle.title = (raw.isHidden ? "▸ " : "▾ ") + L("原文")
+            toggle.needsDisplay = true
+        }
+        inner.addArrangedSubview(toggle)
+    }
+    inner.addArrangedSubview(raw)
+
+    let cardView = QMCardView()
+    cardView.wantsLayer = true
+    cardView.addSubview(inner)
+    NSLayoutConstraint.activate([
+        inner.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: padH),
+        inner.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -padH),
+        inner.topAnchor.constraint(equalTo: cardView.topAnchor, constant: padV),
+        inner.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -padV),
+    ])
+    for v in inner.arrangedSubviews {
+        v.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
+    }
+    return cardView
+}
+
+/// All digest cards as one stack (newest first), or a single
+/// empty-state card.
+func digestCardsStack(compact: Bool) -> NSStackView {
+    let stack = NSStackView()
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = compact ? 8 : 12
+    let cards = digestCardDataList()
+    if cards.isEmpty {
+        let empty = NSTextField(labelWithString: L("暂无小结记录"))
+        empty.font = NSFont.systemFont(ofSize: compact ? 11.5 : 12.5)
+        empty.textColor = QMPanelStyle.secondaryText
+        stack.addArrangedSubview(empty)
+    } else {
+        for c in cards { stack.addArrangedSubview(digestCardView(c, compact: compact)) }
+    }
+    for v in stack.arrangedSubviews {
+        v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+    return stack
+}
+
+// MARK: Daily usage store
+
+struct DailyClaudeUsage: Equatable {
+    var name = ""
+    var weekPct: Double? = nil
+    var poolTokens: Double? = nil
+    var cost: Double? = nil
+    var unknownGap = false
+}
+
+struct DailyCodexUsage: Equatable {
+    var tokens: Int? = nil
+    var cost: Double? = nil
+}
+
+struct DailyUsageDay: Equatable {
+    var claude: [String: DailyClaudeUsage] = [:]
+    var codex: DailyCodexUsage? = nil
+}
+
+func loadDailyUsage() -> [String: DailyUsageDay] {
+    guard let data = UserDefaults.standard.data(forKey: kDailyUsageKey),
+          let raw = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]]
+    else { return [:] }
+    var out: [String: DailyUsageDay] = [:]
+    for (day, r) in raw {
+        var d = DailyUsageDay()
+        if let accounts = r["claude"] as? [String: [String: Any]] {
+            for (id, a) in accounts {
+                d.claude[id] = DailyClaudeUsage(
+                    name: a["name"] as? String ?? "",
+                    weekPct: (a["weekPct"] as? NSNumber)?.doubleValue,
+                    poolTokens: (a["poolTokens"] as? NSNumber)?.doubleValue,
+                    cost: (a["cost"] as? NSNumber)?.doubleValue,
+                    unknownGap: (a["unknownGap"] as? NSNumber)?.boolValue ?? false)
+            }
+        }
+        if let c = r["codex"] as? [String: Any] {
+            d.codex = DailyCodexUsage(
+                tokens: (c["tokens"] as? NSNumber)?.intValue,
+                cost: (c["cost"] as? NSNumber)?.doubleValue)
+        }
+        out[day] = d
+    }
+    return out
+}
+
+/// Persist, pruning to the last 90 days. Writes only when the
+/// encoded store actually changed; returns whether it wrote.
+@discardableResult
+func saveDailyUsage(_ all: [String: DailyUsageDay]) -> Bool {
+    let cutoff = qmDayString(Calendar.current.date(byAdding: .day, value: -89, to: Date()) ?? Date())
+    var raw: [String: [String: Any]] = [:]
+    for (day, d) in all where day >= cutoff {
+        var r: [String: Any] = [:]
+        var accounts: [String: [String: Any]] = [:]
+        for (id, a) in d.claude {
+            var x: [String: Any] = ["name": a.name]
+            if let v = a.weekPct { x["weekPct"] = v }
+            if let v = a.poolTokens { x["poolTokens"] = v }
+            if let v = a.cost { x["cost"] = v }
+            if a.unknownGap { x["unknownGap"] = true }
+            accounts[id] = x
+        }
+        if !accounts.isEmpty { r["claude"] = accounts }
+        if let c = d.codex {
+            var x: [String: Any] = [:]
+            if let v = c.tokens { x["tokens"] = v }
+            if let v = c.cost { x["cost"] = v }
+            if !x.isEmpty { r["codex"] = x }
+        }
+        if !r.isEmpty { raw[day] = r }
+    }
+    guard let data = try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys]) else { return false }
+    if UserDefaults.standard.data(forKey: kDailyUsageKey) == data { return false }
+    UserDefaults.standard.set(data, forKey: kDailyUsageKey)
+    return true
+}
+
+/// Record one account's banked consumption for a day (live path:
+/// overwrites with the accumulator's current totals).
+@discardableResult
+func recordDailyClaudeUsage(day: String, id: String, name: String,
+                            weekPct: Double, poolTokens: Double, cost: Double,
+                            unknownGap: Bool = false) -> Bool {
+    var all = loadDailyUsage()
+    var d = all[day] ?? DailyUsageDay()
+    d.claude[id] = DailyClaudeUsage(name: name, weekPct: weekPct, poolTokens: poolTokens, cost: cost,
+                                    unknownGap: unknownGap)
+    all[day] = d
+    return saveDailyUsage(all)
+}
+
+/// Record Codex's day from the log stats. `overwrite` for the exact
+/// log parse; digest backfill only fills what is missing.
+@discardableResult
+func recordDailyCodexUsage(day: String, tokens: Int?, cost: Double?, overwrite: Bool) -> Bool {
+    var all = loadDailyUsage()
+    var d = all[day] ?? DailyUsageDay()
+    var c = d.codex ?? DailyCodexUsage()
+    if overwrite || c.tokens == nil { c.tokens = tokens ?? c.tokens }
+    if overwrite || c.cost == nil { c.cost = cost ?? c.cost }
+    d.codex = c
+    all[day] = d
+    return saveDailyUsage(all)
+}
+
+/// Merge CodexStats' per-day parse (its candidate files cover the
+/// trailing week). Returns how many day rows changed.
+@discardableResult
+func mergeDailyCodexUsage(_ byDay: [String: DayStat]) -> Int {
+    let cal = Calendar.current
+    let cutoff = qmDayString(cal.date(byAdding: .day, value: -6, to: Date()) ?? Date())
+    let today = qmDayString()
+    var all = loadDailyUsage()
+    var changed = 0
+    for (day, s) in byDay where day >= cutoff && day <= today {
+        var d = all[day] ?? DailyUsageDay()
+        let next = DailyCodexUsage(tokens: s.tokens, cost: s.cost)
+        if d.codex != next {
+            d.codex = next
+            all[day] = d
+            changed += 1
+        }
+    }
+    if changed > 0 { saveDailyUsage(all) }
+    return changed
+}
+
+// MARK: Backfill from digest history text
+
+struct DailyUsageBackfillSummary {
+    var digestDays = 0
+    var filledDays = 0
+    var fullLines = 0
+    var costOnlyLines = 0
+    var skippedLines = 0
+    var codexLines = 0
+}
+
+private func dailyUsageTokenValue(_ number: String, _ suffix: String) -> Double {
+    let v = Double(number) ?? 0
+    switch suffix {
+    case "K": return v * 1_000
+    case "M": return v * 1_000_000
+    case "B": return v * 1_000_000_000
+    case "亿": return v * 100_000_000
+    default: return v
+    }
+}
+
+private func dailyUsageAccountID(forName name: String) -> String {
+    for i in claudeAccounts().indices where claudeAccountDisplayName(i) == name {
+        if let id = claudeAccountID(at: i) { return id }
+    }
+    return "name:" + name
+}
+
+/// Parse past digest bodies into daily rows, filling only fields
+/// that are still missing (live rows always win). dev81 lines carry
+/// percent + pool + money; dev80 lines money only; older lines only
+/// a remaining percent, which says nothing about that day's use and
+/// is skipped rather than recorded as zero.
+/// Merge phantom account keys left by the pre-dev86 name
+/// truncation ("name:星" for 账号1, "name:见" for 账号3) into
+/// the real roster accounts, per day, then delete the phantom
+/// keys. Past days sum (the phantom row holds that day's
+/// backfilled share); today's live row is authoritative and is
+/// never overwritten or inflated. Unmappable unknown keys are
+/// kept in the store but hidden by the breakdown (see
+/// dailyUsageSummaries) and logged here.
+func repairDailyUsageAccountKeys() {
+    var all = loadDailyUsage()
+    let rosterIDs = Set(claudeAccounts().map { $0.id })
+    func targetID(forKey key: String) -> String? {
+        guard key.hasPrefix("name:") else { return nil }
+        let name = String(key.dropFirst(5))
+        var suffixMatch: String? = nil
+        for i in claudeAccounts().indices {
+            let full = claudeAccountDisplayName(i)
+            if full == name { return claudeAccountID(at: i) }
+            if full.hasSuffix(name), !name.isEmpty {
+                if suffixMatch != nil { return nil } // ambiguous
+                suffixMatch = claudeAccountID(at: i)
+            }
+        }
+        return suffixMatch
+    }
+    let today = qmDayString()
+    var merged: [String] = []
+    var unknown: [String] = []
+    var changed = false
+    for day in Array(all.keys) {
+        guard var d = all[day] else { continue }
+        for key in Array(d.claude.keys) where !rosterIDs.contains(key) {
+            guard let src = d.claude[key] else { continue }
+            guard let tid = targetID(forKey: key) else {
+                if !unknown.contains(key) { unknown.append(key) }
+                continue
+            }
+            var dst = d.claude[tid] ?? DailyClaudeUsage()
+            if dst.name.isEmpty {
+                if let idx = claudeAccounts().firstIndex(where: { $0.id == tid }) {
+                    dst.name = claudeAccountDisplayName(idx)
+                }
+            }
+            if day < today {
+                if let v = src.cost { dst.cost = (dst.cost ?? 0) + v }
+                if let v = src.weekPct { dst.weekPct = (dst.weekPct ?? 0) + v }
+                if let v = src.poolTokens { dst.poolTokens = (dst.poolTokens ?? 0) + v }
+            } else {
+                if dst.cost == nil { dst.cost = src.cost }
+                if dst.weekPct == nil { dst.weekPct = src.weekPct }
+                if dst.poolTokens == nil { dst.poolTokens = src.poolTokens }
+            }
+            d.claude[tid] = dst
+            d.claude.removeValue(forKey: key)
+            changed = true
+            let tag = "\(key)->\(tid)@\(day)"
+            if !merged.contains(tag) { merged.append(tag) }
+        }
+        all[day] = d
+    }
+    if changed { saveDailyUsage(all) }
+    if !merged.isEmpty {
+        logLine("daily usage repair: merged phantom keys " + merged.joined(separator: " "))
+    }
+    if !unknown.isEmpty {
+        logLine("daily usage repair: unknown account keys hidden from breakdown: "
+                + unknown.joined(separator: " "))
+    }
+}
+
+@discardableResult
+func backfillDailyUsageFromDigest() -> DailyUsageBackfillSummary {
+    repairDailyUsageAccountKeys()
+    var summary = DailyUsageBackfillSummary()
+    var all = loadDailyUsage()
+    for entry in loadDigestHistoryEntries() {
+        guard let day = entry["day"], let body = entry["body"], qmDate(forDay: day) != nil else { continue }
+        var parsedAny = false
+        var dayChanged = false
+        var d = all[day] ?? DailyUsageDay()
+        for line in body.split(separator: "\n").map(String.init) {
+            if line.hasPrefix("Codex ") {
+                guard let g = regexFirst(#"([0-9]+(?:\.[0-9]+)?)([KMB])? tokens · \$([0-9]+(?:\.[0-9]+)?)"#, in: line)
+                else { continue }
+                parsedAny = true
+                summary.codexLines += 1
+                var c = d.codex ?? DailyCodexUsage()
+                let before = c
+                if c.tokens == nil { c.tokens = Int(dailyUsageTokenValue(g[1], g[2]).rounded()) }
+                if c.cost == nil { c.cost = Double(g[3]) }
+                if c != before { d.codex = c; dayChanged = true }
+                continue
+            }
+            guard line.hasPrefix("Muse ") || line.hasPrefix("Claude ") else { continue }
+            // dev86 fix: "Muse " is 5 characters, not 7 — the old
+            // dropFirst(7) ate the first two characters of every
+            // account name, filing 账号1 under 星 and 账号3 under
+            // 见 (phantom breakdown rows), and dropping two-char
+            // names like 账号2 entirely. Match the roster's full
+            // display names first; marker extraction is the
+            // fallback for names no longer on the roster.
+            let rest = String(line.dropFirst(line.hasPrefix("Muse ") ? 5 : 7))
+            var name = ""
+            for i in claudeAccounts().indices {
+                let full = claudeAccountDisplayName(i)
+                if rest.hasPrefix(full) { name = full; break }
+            }
+            if name.isEmpty {
+                name = rest
+                for marker in [" 今日用", " 今日池", " 今日约", " 剩", ": ", "：", " 今日"] {
+                    if let r = rest.range(of: marker) {
+                        name = String(rest[..<r.lowerBound])
+                        break
+                    }
+                }
+                name = name.trimmingCharacters(in: .whitespaces)
+            }
+            guard !name.isEmpty else { continue }
+            let pct = regexFirst(#"(?:今日用|used|今日)\s*([0-9]+(?:\.[0-9]+)?)%"#, in: line)
+                .flatMap { Double($0[1]) }
+            let pool = regexFirst(#"(?:今日池|池|pool today|pool|今日プール|プール)\s*≈\s*([0-9]+(?:\.[0-9]+)?)([KMB]|亿)?"#, in: line)
+                .map { dailyUsageTokenValue($0[1], $0[2]) }
+            let cost = regexFirst(#"\$([0-9]+(?:\.[0-9]+)?)"#, in: line)
+                .flatMap { Double($0[1]) }
+            if pct == nil && pool == nil && cost == nil {
+                summary.skippedLines += 1
+                continue
+            }
+            parsedAny = true
+            if cost != nil && (pct != nil || pool != nil) { summary.fullLines += 1 }
+            else { summary.costOnlyLines += 1 }
+            let id = dailyUsageAccountID(forName: name)
+            var row = d.claude[id] ?? DailyClaudeUsage()
+            let before = row
+            if row.name.isEmpty { row.name = name }
+            if row.weekPct == nil { row.weekPct = pct ?? (pool != nil ? 0 : nil) }
+            if row.poolTokens == nil { row.poolTokens = pool ?? (pct != nil ? 0 : nil) }
+            if row.cost == nil { row.cost = cost }
+            if row != before { d.claude[id] = row; dayChanged = true }
+        }
+        if parsedAny { summary.digestDays += 1 }
+        if dayChanged {
+            all[day] = d
+            summary.filledDays += 1
+        }
+    }
+    if summary.filledDays > 0 { saveDailyUsage(all) }
+    return summary
+}
+
+// MARK: Chart data
+
+/// dev96: one account's slice of a day's stacked bar. rosterIndex
+/// is the account's roster position (identity colour from
+/// kClaudePalette: 账号1 blue / 账号2 purple / 账号3 orange /
+/// 账号4 green / 账号5 red); -1 is Codex (teal, the established
+/// Codex colour), -2 folds historical keys no longer on the
+/// roster into one grey segment so the stack still sums to the
+/// day total instead of silently dropping money.
+struct DailyUsageSegment {
+    var id: String
+    var name: String
+    var cost: Double
+    var rosterIndex: Int
+    var color: NSColor {
+        if rosterIndex >= 0 {
+            return kClaudePalette[rosterIndex % kClaudePalette.count]
+        }
+        return rosterIndex == -1 ? .systemTeal : .systemGray
+    }
+}
+
+struct DailyUsagePoint {
+    var day: String
+    var claudeCost: Double
+    var codexCost: Double
+    /// dev96: per-account slices, roster order, Codex last.
+    /// Sums to `total` (unknown keys ride the grey segment).
+    var segments: [DailyUsageSegment] = []
+    var total: Double { claudeCost + codexCost }
+}
+
+/// The trailing `range` days ending today, trimmed at the front to
+/// the first day that has any record — a young store draws the days
+/// it has, never invented bars. Gaps inside the recorded span draw
+/// as empty slots. dev96: each point also carries its per-account
+/// segments for the stacked chart; the totals are unchanged.
+func dailyUsagePoints(range: Int) -> [DailyUsagePoint] {
+    let all = loadDailyUsage()
+    let cal = Calendar.current
+    var days: [String] = (0..<range).reversed().compactMap { back in
+        cal.date(byAdding: .day, value: -back, to: Date()).map { qmDayString($0) }
+    }
+    guard let earliest = all.keys.filter({ $0 <= qmDayString() }).min() else { return [] }
+    if let idx = days.firstIndex(where: { $0 >= earliest }) {
+        days = Array(days[idx...])
+    }
+    let roster = claudeAccounts()
+    return days.map { day in
+        let d = all[day]
+        let claude = d?.claude.values.compactMap { $0.cost }.reduce(0, +) ?? 0
+        var segments: [DailyUsageSegment] = []
+        var rosterSum = 0.0
+        for (i, a) in roster.enumerated() {
+            let cost = d?.claude[a.id]?.cost ?? 0
+            rosterSum += cost
+            segments.append(DailyUsageSegment(
+                id: a.id, name: claudeAccountDisplayName(i),
+                cost: cost, rosterIndex: i))
+        }
+        let other = claude - rosterSum
+        if other > 0.004 {
+            segments.append(DailyUsageSegment(
+                id: "__other", name: L("其他账号"),
+                cost: other, rosterIndex: -2))
+        }
+        segments.append(DailyUsageSegment(
+            id: "__codex", name: "Codex",
+            cost: d?.codex?.cost ?? 0, rosterIndex: -1))
+        return DailyUsagePoint(day: day, claudeCost: claude,
+                               codexCost: d?.codex?.cost ?? 0,
+                               segments: segments)
+    }
+}
+
+struct DailyUsageSummary {
+    var id: String
+    var name: String
+    var weekPct: Double? = nil
+    var weekPctPartial = false
+    var poolTokens: Double = 0
+    var cost: Double = 0
+    var tokens: Int = 0
+}
+
+/// Per-account totals over the trailing `range` days (roster order,
+/// then any historical names no longer on the roster), Codex last.
+func dailyUsageSummaries(range: Int) -> [DailyUsageSummary] {
+    let all = loadDailyUsage()
+    let cutoff = qmDayString(Calendar.current.date(byAdding: .day, value: -(range - 1), to: Date()) ?? Date())
+    var byID: [String: DailyUsageSummary] = [:]
+    var codex = DailyUsageSummary(id: "__codex", name: "Codex")
+    var codexSeen = false
+    for (day, d) in all where day >= cutoff {
+        for (id, a) in d.claude {
+            var s = byID[id] ?? DailyUsageSummary(id: id, name: a.name)
+            if s.name.isEmpty { s.name = a.name }
+            if let w = a.weekPct {
+                s.weekPct = (s.weekPct ?? 0) + w
+            } else if a.cost != nil {
+                s.weekPctPartial = true
+            }
+            if a.unknownGap { s.weekPctPartial = true }
+            s.poolTokens += a.poolTokens ?? 0
+            s.cost += a.cost ?? 0
+            byID[id] = s
+        }
+        if let c = d.codex {
+            codexSeen = true
+            codex.tokens += c.tokens ?? 0
+            codex.cost += c.cost ?? 0
+        }
+    }
+    var out: [DailyUsageSummary] = []
+    var placed = Set<String>()
+    for i in claudeAccounts().indices {
+        guard let id = claudeAccountID(at: i) else { continue }
+        var s = byID[id] ?? DailyUsageSummary(id: id, name: claudeAccountDisplayName(i))
+        s.name = claudeAccountDisplayName(i)
+        out.append(s)
+        placed.insert(id)
+    }
+    // dev86: unknown keys (phantom rows from the old name
+    // truncation, or accounts since removed from the roster)
+    // never get their own breakdown row — repairDailyUsage-
+    // AccountKeys merges what it can and logs the rest.
+    _ = placed
+    if codexSeen { out.append(codex) }
+    return out
+}
+
+/// Daily-cost chart, stacked per account (dev96). 7/30-day mode:
+/// one column per day, each Muse account a segment in its
+/// identity colour (roster order, bottom up), Codex teal on top;
+/// hover previews a day, click pins it, and the detail line under
+/// the chart (owned by the settings controller) lists that day's
+/// per-account amounts. 今日 mode (rangeDays == 1): one horizontal
+/// bar row per account with amount + share, so today no longer
+/// reads as just the last column of the 7-day chart. Hand-drawn
+/// in the panels' language; draws only while the settings window
+/// is open, zero standing cost, no timers.
+final class DailyUsageChartView: NSView {
+    var points: [DailyUsagePoint] = [] {
+        didSet {
+            hoverIndex = nil
+            hoverRow = nil
+            if let p = pinnedIndex, !points.indices.contains(p) {
+                pinnedIndex = nil
+            }
+            notifyDetail()
+        }
+    }
+    var rangeDays = 7 {
+        didSet {
+            // A pinned slot means a different day in a new range.
+            hoverIndex = nil
+            hoverRow = nil
+            pinnedIndex = nil
+            notifyDetail()
+        }
+    }
+    /// Fired whenever the day shown in the detail line changes
+    /// (hover, pin, new data). The controller renders the text.
+    var onDetailChanged: ((DailyUsagePoint?) -> Void)?
+    private var hoverIndex: Int?
+    private var pinnedIndex: Int?
+    private var hoverRow: Int?
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// The day the detail line describes: hovered, else pinned,
+    /// else the last point (today).
+    var detailPoint: DailyUsagePoint? {
+        if let i = hoverIndex ?? pinnedIndex, points.indices.contains(i) {
+            return points[i]
+        }
+        return points.last
+    }
+
+    /// Pin a day (click, or the render harness). Clicking the
+    /// pinned day again unpins back to today.
+    func pinDay(index: Int?) {
+        pinnedIndex = (index != nil && index == pinnedIndex) ? nil : index
+        notifyDetail()
+    }
+
+    private func notifyDetail() {
+        needsDisplay = true
+        if let p = detailPoint {
+            let parts = p.segments.filter { $0.cost > 0.004 }
+                .map { "\($0.name) \(fmtMoney($0.cost))" }
+            toolTip = p.day + " · " + L("合计") + " " + fmtMoney(p.total)
+                + (parts.isEmpty ? "" : "\n" + parts.joined(separator: " · "))
+        } else {
+            toolTip = nil
+        }
+        onDetailChanged?(detailPoint)
+    }
+
+    // MARK: Layout shared by drawing and hit-testing
+
+    private var isTodayMode: Bool { rangeDays == 1 }
+    private var plotX: CGFloat { isTodayMode ? 8 : 44 }
+
+    /// Legend entries in stack order: roster accounts, 其他账号
+    /// (only when it actually appears in range), Codex last.
+    private var legendItems: [DailyUsageSegment] {
+        var seen = Set<String>()
+        var items: [DailyUsageSegment] = []
+        for p in points {
+            for seg in p.segments where seen.insert(seg.id).inserted {
+                items.append(seg)
+            }
+        }
+        return items.sorted {
+            let ka = $0.rosterIndex >= 0 ? $0.rosterIndex
+                : ($0.rosterIndex == -2 ? 90 : 99)
+            let kb = $1.rosterIndex >= 0 ? $1.rosterIndex
+                : ($1.rosterIndex == -2 ? 90 : 99)
+            return ka < kb
+        }
+    }
+
+    /// Legend rows (wraps when account names are long); returns
+    /// the y just below the last row.
+    private func legendBottom() -> CGFloat {
+        // 今日 rows carry their own dot + name; a legend above
+        // them would just repeat the same six labels.
+        if isTodayMode { return 2 }
+        let font = NSFont.systemFont(ofSize: 10.5)
+        var x = plotX
+        var rows = 1
+        for item in legendItems {
+            let w = 14 + (item.name as NSString)
+                .size(withAttributes: [.font: font]).width + 16
+            if x > plotX, x + w > bounds.width - 8 {
+                rows += 1
+                x = plotX
+            }
+            x += w
+        }
+        return 2 + CGFloat(rows) * 16
+    }
+
+    private var plotTop: CGFloat { legendBottom() + 26 }
+    private var plotBottom: CGFloat { bounds.height - 22 }
+
+    /// 今日 mode row rects, one per segment of the last point.
+    private func todayRowRects() -> [NSRect] {
+        guard let p = points.last, !p.segments.isEmpty else { return [] }
+        let top = legendBottom() + 10
+        let avail = max(0, bounds.height - top - 6)
+        let rowH = min(32, avail / CGFloat(p.segments.count))
+        return p.segments.indices.map {
+            NSRect(x: 0, y: top + CGFloat($0) * rowH,
+                   width: bounds.width, height: rowH)
+        }
+    }
+
+    // MARK: Hover / click
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited,
+                      .activeInKeyWindow, .inVisibleRect],
+            owner: self, userInfo: nil))
+    }
+
+    override func resetCursorRects() {
+        if !isTodayMode, points.count > 1 {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    private func dayIndex(at point: NSPoint) -> Int? {
+        guard !points.isEmpty else { return nil }
+        let plotW = bounds.width - plotX - 10
+        guard plotW > 0, point.x >= plotX, point.x <= plotX + plotW,
+              point.y >= legendBottom(), point.y <= bounds.height
+        else { return nil }
+        let slotW = plotW / CGFloat(points.count)
+        let i = Int((point.x - plotX) / slotW)
+        return points.indices.contains(i) ? i : nil
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if isTodayMode {
+            let row = todayRowRects().firstIndex { $0.contains(pt) }
+            if row != hoverRow { hoverRow = row; needsDisplay = true }
+        } else {
+            let i = dayIndex(at: pt)
+            if i != hoverIndex { hoverIndex = i; notifyDetail() }
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverRow = nil
+        if hoverIndex != nil { hoverIndex = nil; notifyDetail() }
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !isTodayMode else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if let i = dayIndex(at: pt) { pinDay(index: i) }
+    }
+
+    // MARK: Drawing
+
+    private func moneyLabel(_ v: Double, compact: Bool) -> String {
+        if compact {
+            if v >= 10 { return String(format: "$%.0f", v) }
+            if v == v.rounded() { return String(format: "$%.0f", v) }
+            return String(format: "$%.1f", v)
+        }
+        return fmtMoney(v)
+    }
+
+    private func drawText(_ s: String, in rect: NSRect, font: NSFont,
+                          color: NSColor, alignment: NSTextAlignment) {
+        let ps = NSMutableParagraphStyle()
+        ps.alignment = alignment
+        ps.lineBreakMode = .byClipping
+        (s as NSString).draw(in: rect, withAttributes: [
+            .font: font, .foregroundColor: color, .paragraphStyle: ps,
+        ])
+    }
+
+    private func drawLegend() {
+        let font = NSFont.systemFont(ofSize: 10.5)
+        var x = plotX
+        var y: CGFloat = 2
+        for item in legendItems {
+            let w = 14 + (item.name as NSString)
+                .size(withAttributes: [.font: font]).width + 16
+            if x > plotX, x + w > bounds.width - 8 {
+                y += 16
+                x = plotX
+            }
+            item.color.setFill()
+            NSBezierPath(roundedRect: NSRect(x: x, y: y + 3, width: 10, height: 10),
+                         xRadius: 3, yRadius: 3).fill()
+            drawText(item.name,
+                     in: NSRect(x: x + 14, y: y, width: w - 14, height: 16),
+                     font: font, color: QMPanelStyle.secondaryText,
+                     alignment: .left)
+            x += w
+        }
+        // Discoverability hint, only when it fits beside the legend.
+        if !isTodayMode, points.count > 1 {
+            let hint = L("悬停或点选某天看各号")
+            let hw = (hint as NSString).size(withAttributes: [.font: font]).width
+            if x + hw + 8 <= bounds.width {
+                drawText(hint,
+                         in: NSRect(x: bounds.width - hw - 2, y: 2,
+                                    width: hw + 2, height: 16),
+                         font: font, color: QMPanelStyle.tertiaryText,
+                         alignment: .right)
+            }
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let b = bounds
+        guard !points.isEmpty else {
+            drawText(L("暂无用量记录"),
+                     in: NSRect(x: b.minX, y: b.midY - 8, width: b.width, height: 16),
+                     font: NSFont.systemFont(ofSize: 11.5), color: QMPanelStyle.secondaryText,
+                     alignment: .center)
+            return
+        }
+        if !isTodayMode { drawLegend() }
+        if isTodayMode {
+            drawTodayRows()
+        } else {
+            drawStackedColumns()
+        }
+    }
+
+    /// 今日: one bar row per account (roster order, Codex last),
+    /// length against the biggest account, amount + share at right.
+    private func drawTodayRows() {
+        guard let p = points.last else { return }
+        let rects = todayRowRects()
+        let maxCost = max(p.segments.map { $0.cost }.max() ?? 0, 0.01)
+        let barX: CGFloat = 92
+        let amountW: CGFloat = 132
+        let barW = max(40, bounds.width - barX - amountW - 8)
+        for (i, seg) in p.segments.enumerated() where rects.indices.contains(i) {
+            let row = rects[i]
+            let midY = row.midY
+            if hoverRow == i {
+                QMPanelStyle.controlFill.setFill()
+                NSBezierPath(roundedRect: row.insetBy(dx: 2, dy: 1),
+                             xRadius: 7, yRadius: 7).fill()
+            }
+            seg.color.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 8, y: midY - 4, width: 8, height: 8),
+                         xRadius: 2.5, yRadius: 2.5).fill()
+            drawText(seg.name,
+                     in: NSRect(x: 22, y: midY - 7, width: 66, height: 14),
+                     font: NSFont.systemFont(ofSize: 11.5),
+                     color: seg.cost > 0.004 ? .labelColor
+                                              : QMPanelStyle.secondaryText,
+                     alignment: .left)
+            let track = NSRect(x: barX, y: midY - 7, width: barW, height: 14)
+            QMPanelStyle.controlFill.setFill()
+            NSBezierPath(roundedRect: track, xRadius: 7, yRadius: 7).fill()
+            if seg.cost > 0.004 {
+                let w = max(14, barW * CGFloat(seg.cost / maxCost))
+                seg.color.setFill()
+                NSBezierPath(roundedRect: NSRect(x: barX, y: track.minY,
+                                                 width: w, height: 14),
+                             xRadius: 7, yRadius: 7).fill()
+            }
+            let share = p.total > 0.004
+                ? String(format: "%.0f%%", seg.cost / p.total * 100)
+                : "—"
+            drawText(fmtMoney(seg.cost) + " · " + share,
+                     in: NSRect(x: bounds.width - amountW, y: midY - 7,
+                                width: amountW - 2, height: 14),
+                     font: NSFont.monospacedDigitSystemFont(
+                        ofSize: 11.5, weight: .semibold),
+                     color: seg.cost > 0.004 ? .labelColor
+                                              : QMPanelStyle.tertiaryText,
+                     alignment: .right)
+        }
+    }
+
+    /// 7/30 天: stacked columns, one segment per account.
+    private func drawStackedColumns() {
+        let b = bounds
+        let plotW = b.width - plotX - 10
+        let plotH = max(10, plotBottom - plotTop)
+        // dev85: tight ceiling — 12% headroom over the tallest bar,
+        // rounded up to the next fine step (1/1.2/1.5/2/2.5/…), so
+        // a $102 day tops out at $120 instead of the old coarse
+        // 1/2/5 ladder's $200 with the top half of the plot empty.
+        let rawMax = max(points.map { $0.total }.max() ?? 0, 0.01)
+        let target = rawMax * 1.12
+        let magnitude = pow(10, floor(log10(target)))
+        let normalized = target / magnitude
+        let steps: [Double] = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]
+        let nice = steps.first { $0 >= normalized } ?? 10
+        let maxY = nice * magnitude
+        // Gridlines + y labels (quarters, so the scale reads at a
+        // glance; labels in readable secondary, not tertiary).
+        for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let y = plotBottom - plotH * CGFloat(frac)
+            NSColor.labelColor.withAlphaComponent(frac == 0 ? 0.30 : 0.13).setStroke()
+            let line = NSBezierPath()
+            line.move(to: NSPoint(x: plotX, y: y))
+            line.line(to: NSPoint(x: plotX + plotW, y: y))
+            line.lineWidth = 0.5
+            line.stroke()
+            drawText(moneyLabel(maxY * frac, compact: true),
+                     in: NSRect(x: b.minX, y: y - 6, width: plotX - 5, height: 12),
+                     font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular),
+                     color: QMPanelStyle.secondaryText, alignment: .right)
+        }
+        // Average line across the recorded span (dev86): the
+        // Codex analytics pages always give the bars a reference
+        // level; without it a tall day reads as pure noise.
+        let recorded = points.filter { $0.total > 0 }
+        if recorded.count > 1 {
+            let avg = recorded.reduce(0) { $0 + $1.total } / Double(recorded.count)
+            let ay = plotBottom - plotH * CGFloat(min(avg / maxY, 1))
+            NSColor.labelColor.withAlphaComponent(0.45).setStroke()
+            let dash = NSBezierPath()
+            dash.move(to: NSPoint(x: plotX, y: ay))
+            dash.line(to: NSPoint(x: plotX + plotW, y: ay))
+            dash.lineWidth = 1
+            dash.setLineDash([4, 4], count: 2, phase: 0)
+            dash.stroke()
+            drawText(L("日均") + " " + moneyLabel(avg, compact: true),
+                     in: NSRect(x: plotX + 6, y: ay - 15, width: 92, height: 12),
+                     font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium),
+                     color: QMPanelStyle.secondaryText, alignment: .left)
+        }
+        let slotW = plotW / CGFloat(points.count)
+        let barW = min(52, max(5, slotW * 0.58))
+        let compactAmounts = rangeDays > 7
+        let maxTotal = points.map { $0.total }.max() ?? 0
+        let focusIndex = hoverIndex ?? pinnedIndex
+        for (i, p) in points.enumerated() {
+            let cx = plotX + slotW * (CGFloat(i) + 0.5)
+            let totalH = plotH * CGFloat(min(p.total / maxY, 1))
+            let isToday = p.day == qmDayString()
+            let isFocus = focusIndex == i
+            if isFocus {
+                // A pill hugging the bar, not a full-slot slab —
+                // at 7-day slot widths the slab read as a grey
+                // block swallowing the column (render check).
+                let hiW = min(slotW - 4, barW + 18)
+                let hiTop = max(plotTop - 4, plotBottom - totalH - 24)
+                QMPanelStyle.controlFill.setFill()
+                NSBezierPath(roundedRect: NSRect(
+                    x: cx - hiW / 2, y: hiTop,
+                    width: hiW, height: plotBottom + 4 - hiTop),
+                    xRadius: 10, yRadius: 10).fill()
+            }
+            if p.total <= 0 {
+                // Empty slot: a faint baseline tick so the day
+                // still reads as a day, not a gap in the axis.
+                NSColor.labelColor.withAlphaComponent(0.18).setFill()
+                NSBezierPath(roundedRect: NSRect(x: cx - barW / 2, y: plotBottom - 3,
+                                                 width: barW, height: 3),
+                             xRadius: 1.5, yRadius: 1.5).fill()
+            }
+            if p.total > 0 {
+                let barRect = NSRect(x: cx - barW / 2, y: plotBottom - totalH,
+                                     width: barW, height: max(totalH, 3))
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(roundedRect: barRect, xRadius: min(6, barW / 2),
+                             yRadius: min(6, barW / 2)).addClip()
+                // Past days sit a step back; today and the
+                // hovered/pinned day are full strength, and while
+                // one day is focused the rest step further back.
+                let barAlpha: CGFloat = (isToday || isFocus) ? 1
+                    : (focusIndex != nil ? 0.68 : 0.80)
+                var yCursor = plotBottom
+                let visible = p.segments.filter { $0.cost > 0.004 }
+                for (j, seg) in visible.enumerated() {
+                    let segH = totalH * CGFloat(seg.cost / p.total)
+                    seg.color.withAlphaComponent(barAlpha).setFill()
+                    NSRect(x: barRect.minX, y: yCursor - segH,
+                           width: barW, height: segH).fill()
+                    // Hairline between segments so neighbouring
+                    // identity colours stay separable at 30-day
+                    // bar widths.
+                    if j < visible.count - 1, segH > 3 {
+                        QMPanelStyle.windowBackground
+                            .withAlphaComponent(0.85).setFill()
+                        NSRect(x: barRect.minX, y: yCursor - segH,
+                               width: barW, height: 1).fill()
+                    }
+                    yCursor -= segH
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                // 30-day slots are too narrow for every amount;
+                // label only the tallest bar there — plus the
+                // focused day, whose amount the detail line backs.
+                if !compactAmounts || p.total == maxTotal || isFocus {
+                    drawText(moneyLabel(p.total, compact: compactAmounts),
+                             in: NSRect(x: cx - 30, y: barRect.minY - 16,
+                                        width: 60, height: 13),
+                             font: NSFont.monospacedDigitSystemFont(
+                                ofSize: compactAmounts ? 9 : 10, weight: .semibold),
+                             color: .labelColor, alignment: .center)
+                }
+            }
+            let showDate = rangeDays <= 7 || i % 5 == 0 || i == points.count - 1
+            if showDate {
+                drawText(isToday && rangeDays <= 7 ? L("今日") : String(p.day.suffix(5)),
+                         in: NSRect(x: cx - 24, y: plotBottom + 5,
+                                    width: 48, height: 13),
+                         font: NSFont.monospacedDigitSystemFont(
+                            ofSize: 9.5,
+                            weight: (isToday || isFocus) ? .semibold : .regular),
+                         color: (isToday || isFocus)
+                            ? .labelColor : QMPanelStyle.secondaryText,
+                         alignment: .center)
+            }
+        }
+    }
+}
+
 func claudeAccountID(at index: Int) -> String? {
     let list = claudeAccounts()
     return list.indices.contains(index) ? list[index].id : nil
@@ -134,6 +1952,74 @@ let kOrigin = "https://muse.ai"
 /// blue/purple for the two hard-coded slots).
 let kClaudePalette: [NSColor] = [.systemBlue, .systemPurple, .systemOrange, .systemGreen,
                                  .systemRed, .systemTeal, .systemPink, .systemIndigo]
+
+/// Names in a stored Cookie header, duplicates kept (a duplicated
+/// name across domains is itself an integrity finding).
+func cookieMirrorNames(_ header: String) -> [String] {
+    header.split(separator: ";").compactMap { part in
+        let name = part.split(separator: "=", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        return name.isEmpty ? nil : name
+    }
+}
+
+/// One cookie's identity + attributes for probe logs. The value is
+/// session material and is never included.
+func cookieDescriptor(_ c: HTTPCookie) -> String {
+    var flags: [String] = []
+    if c.isSecure { flags.append("secure") }
+    if c.isHTTPOnly { flags.append("httpOnly") }
+    if c.isSessionOnly { flags.append("sessionOnly") }
+    if !c.domain.hasPrefix(".") { flags.append("hostOnly") }
+    let exp: String
+    if let d = c.expiresDate {
+        let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd HH:mm"
+        exp = df.string(from: d)
+    } else { exp = "session" }
+    return "\(c.name)@\(c.domain)\(c.path) exp=\(exp)"
+        + (flags.isEmpty ? "" : " " + flags.joined(separator: ","))
+}
+
+/// dev92 integrity probe line: window store vs mirror. Public
+/// records say the required set since 2026-10-27 is hatch_sess +
+/// hatch_native_auth_device + a __Host- cookie, with hatch_sess
+/// itself on a 30-day rolling renewal — yet the server-side
+/// session dies after ~7 days (dev93 correction of the dev92
+/// 24 h model). Either a required cookie never reaches
+/// the mirror, attributes that matter are lost on the way, or the
+/// 7-day death is server-side session policy. This line separates
+/// the first two from the third. An empty store read is reported
+/// as cold-or-empty, never as "cookies missing": a data store
+/// whose window has not run in this process can read empty while
+/// its on-disk cookies are intact (dev48).
+func cookieIntegrityLine(slot: Int, reason: String,
+                         store: [HTTPCookie], mirrorHeader: String) -> String {
+    let mine = store.filter { $0.domain.hasSuffix("muse.ai") }
+    let storeNames = mine.map { $0.name }
+    let mirrorNames = cookieMirrorNames(mirrorHeader)
+    func keyFlags(_ names: [String]) -> String {
+        let s = Set(names)
+        return "sess:\(s.contains("hatch_sess") ? 1 : 0)"
+            + ",native:\(s.contains("hatch_native_auth_device") ? 1 : 0)"
+            + ",host:\(names.contains { $0.hasPrefix("__Host-") } ? 1 : 0)"
+    }
+    func dups(_ names: [String]) -> [String] {
+        var seen = Set<String>(); var out: [String] = []
+        for n in names where !seen.insert(n).inserted && !out.contains(n) { out.append(n) }
+        return out
+    }
+    let missing = Array(Set(storeNames).subtracting(mirrorNames)).sorted()
+    let extra = Array(Set(mirrorNames).subtracting(storeNames)).sorted()
+    return "probe cookie-integrity acct=\(slot + 1) reason=\(reason)"
+        + " storeState=\(mine.isEmpty ? "cold-or-empty" : "readable")"
+        + " store=[\(mine.map(cookieDescriptor).sorted().joined(separator: "; "))]"
+        + " mirror=[\(mirrorNames.joined(separator: ","))]"
+        + " keyStore=\(keyFlags(storeNames)) keyMirror=\(keyFlags(mirrorNames))"
+        + " missingInMirror=[\(missing.joined(separator: ","))]"
+        + " extraInMirror=[\(extra.joined(separator: ","))]"
+        + " dupStore=[\(dups(storeNames).joined(separator: ","))]"
+        + " dupMirror=[\(dups(mirrorNames).joined(separator: ","))]"
+}
 
 func logLine(_ s: String) {
     let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
@@ -215,6 +2101,14 @@ func fmtTokens(_ n: Int) -> String {
 }
 
 func fmtMoney(_ v: Double) -> String { String(format: "$%.2f", v) }
+
+/// Percent with one decimal below 10, whole above (digest lines).
+func fmtPct(_ v: Double) -> String {
+    if v >= 9.95 { return String(format: "%.0f%%", v) }
+    var t = String(format: "%.1f", v)
+    if t.hasSuffix(".0") { t.removeLast(2) }
+    return t + "%"
+}
 
 /// Top-up pool sizes: Chinese renders in 亿, other languages via fmtTokens.
 /// Panel-grade pool figure. The coarse 亿 rounding hides real
@@ -401,10 +2295,14 @@ final class BarRow: NSView {
     init(width: CGFloat = 252) {
         super.init(frame: .zero)
         titleL.font = .systemFont(ofSize: 11.5, weight: .medium)
+        titleL.lineBreakMode = .byTruncatingTail
+        titleL.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         pctL.font = .monospacedDigitSystemFont(ofSize: 15.5, weight: .semibold)
         pctL.alignment = .right
+        pctL.setContentCompressionResistancePriority(.required, for: .horizontal)
         subL.font = .systemFont(ofSize: 10.5)
         subL.textColor = .secondaryLabelColor
+        subL.lineBreakMode = .byTruncatingTail
         for v in [titleL, pctL, bar, subL] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
@@ -744,6 +2642,9 @@ struct ClaudeUsage {
     var topupExpiry: Date?
     var topupUsedPct: Double?
     var topupLeftTokens: Double?
+    /// dev102: "label" (server's own token label) or "counter"
+    /// (topupBalance x25 fallback); logged per fetch.
+    var poolSource: String?
     var remaining: Double { max(0, 100 - percentUsed) }
 }
 
@@ -756,10 +2657,29 @@ enum ClaudeOutcome {
 
 final class RedirectRecorder: NSObject, URLSessionTaskDelegate {
     var locations: [String] = []
-    func reset() { locations = [] }
+    /// dev91 probe: Set-Cookie names seen on redirect responses
+    /// (names only, never values). dev92 also keeps the cookies
+    /// themselves so the session ping can merge a rotation back;
+    /// values still never reach a log.
+    var setCookies: [HTTPCookie] = []
+    func reset() { locations = []; setCookies = [] }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         if let u = request.url?.absoluteString { locations.append(u) }
+        setCookies += Self.cookies(in: response)
         completionHandler(request)
+    }
+    /// Cookies a response tries to set, attributes intact.
+    static func cookies(in response: HTTPURLResponse) -> [HTTPCookie] {
+        guard let url = response.url else { return [] }
+        var fields: [String: String] = [:]
+        for (k, v) in response.allHeaderFields {
+            if let ks = k as? String, let vs = v as? String { fields[ks] = vs }
+        }
+        return HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+    }
+    /// Names only, for probe logs.
+    static func cookieNames(in response: HTTPURLResponse) -> [String] {
+        cookies(in: response).map { $0.name }
     }
 }
 
@@ -780,14 +2700,41 @@ final class ClaudeClient {
     /// once with whatever it wrote. Nil healer = Manual mode.
     var slot = 0
     var healer: ((@escaping (Bool) -> Void) -> Void)?
+    /// dev113: Set-Cookie rotation carried by a fetch whose final
+    /// outcome is .ok, handed to the delegate to merge back into
+    /// the mirror / window store. Since the 2026-12-23 evening
+    /// re-login, slot 1's ok responses re-issued hatch_sess on
+    /// 334 of 386 fetches (other slots: 0) and nothing wrote the
+    /// new value back, so every fetch replayed the superseded
+    /// cookie and the rotation kept invalidating the Muse
+    /// app's own sign-in. Signed-out / failed outcomes never
+    /// reach this callback (dev91 guard).
+    var onOkRotation: (([HTTPCookie]) -> Void)?
+    private var pendingRotation: [HTTPCookie] = []
 
-    private func request(url: String, method: String, headers: [String: String], body: Data?, completion: @escaping (Int, String) -> Void) {
+    private func request(url: String, method: String, headers: [String: String], body: Data?, probe: Bool = false, completion: @escaping (Int, String) -> Void) {
         var req = URLRequest(url: URL(string: url)!)
         req.httpMethod = method
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         req.httpBody = body
-        session.dataTask(with: req) { data, resp, _ in
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        session.dataTask(with: req) { [self] data, resp, _ in
+            let http = resp as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            if probe {
+                // dev91 probe: does the background fetch response
+                // rotate the session cookie? Names only — if the
+                // session cookie shows up here, writing it back to
+                // the mirror could keep accounts signed in without
+                // opening a web window (the server-side session
+                // dies after ~7 days and background fetches alone
+                // do not renew it).
+                var carried = recorder.setCookies
+                if let http { carried += RedirectRecorder.cookies(in: http) }
+                pendingRotation += carried
+                var names = carried.map { $0.name }
+                var seen = Set<String>(); names = names.filter { seen.insert($0).inserted }
+                logLine("probe set-cookie acct=\(slot + 1) names=[\(names.joined(separator: ","))]")
+            }
             let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
             completion(status, text)
         }.resume()
@@ -822,36 +2769,54 @@ final class ClaudeClient {
 
     private func discover(completion: @escaping (String?) -> Void) {
         recorder.reset()
-        request(url: kOrigin + "/", method: "GET", headers: ["Cookie": cookie, "Accept": "text/html", "User-Agent": kUA], body: nil) { [self] status, pageText in
+        request(url: kOrigin + "/", method: "GET", headers: ["Cookie": cookie, "Accept": "text/html", "User-Agent": kUA], body: nil, probe: true) { [self] status, pageText in
             if signedOut(status: status) { completion(nil); return }
             guard status == 200 else { completion(""); return }
             let paths = Array(chunkPaths(pageText).prefix(96))
             if paths.isEmpty { logLine("Muse discover: no chunk paths in shell (\(pageText.count)B)") }
-            discoverInChunks(paths: paths, index: 0, accumulated: "", completion: completion)
+            discoverInChunks(paths: paths, shellPaths: paths, index: 0, accumulated: "", completion: completion)
         }
     }
 
-    private func discoverInChunks(paths: [String], index: Int, accumulated: String, completion: @escaping (String?) -> Void) {
+    private func discoverInChunks(paths: [String], shellPaths: [String], index: Int, accumulated: String, completion: @escaping (String?) -> Void) {
         if accumulated.count > 8 * 1024 * 1024 { completion(""); return }
-        if index >= paths.count { logLine("Muse discover: settings module not found in \(paths.count) chunks"); completion(""); return }
+        if index >= paths.count {
+            // dev110: settings module not located - still scan every
+            // shell chunk for the action before giving up.
+            logLine("Muse discover: settings module not found in \(paths.count) chunks, scanning shell chunks")
+            findActionID(paths: shellPaths, index: 0, completion: completion)
+            return
+        }
         let batch = Array(paths[index..<min(index + 8, paths.count)])
         fetchChunks(batch) { [self] texts in
             let text = accumulated + "\n" + texts.joined(separator: "\n")
             if let module = regexFirst("\\.A\\((\\d+)\\)\\.then\\(\\(\\{[^}]*Settings", in: text)?[1],
                let loader = regexFirst("[,{\\[]\(module),\\w+=>\\{\\w+\\.v\\(\\w+=>Promise\\.all\\(\\[([^\\]]*)", in: text)?[1] {
                 let settingsPaths = Array(chunkPaths(loader).prefix(32))
-                findActionID(paths: settingsPaths, index: 0, completion: completion)
+                // dev110 (2026-12-23 redeploy): the action id stopped
+                // being findable inside the settings chunks alone, so
+                // search settings chunks first, then every shell chunk.
+                var seen = Set(settingsPaths)
+                let all = settingsPaths + shellPaths.filter { seen.insert($0).inserted }
+                findActionID(paths: all, index: 0, completion: completion)
             } else {
-                discoverInChunks(paths: paths, index: index + 8, accumulated: text, completion: completion)
+                discoverInChunks(paths: paths, shellPaths: shellPaths, index: index + 8, accumulated: text, completion: completion)
             }
         }
     }
 
-    private func findActionID(paths: [String], index: Int, completion: @escaping (String?) -> Void) {
-        if index >= paths.count { logLine("Muse discover: action id not found in settings chunks"); completion(""); return }
+    private func findActionID(paths: [String], index: Int, nameHits: Int = 0, bytes: Int = 0,
+                              completion: @escaping (String?) -> Void) {
+        if index >= paths.count {
+            logLine("Muse discover: action id not found chunks=\(paths.count) bytes=\(bytes) nameHits=\(nameHits)")
+            completion(""); return
+        }
         let batch = Array(paths[index..<min(index + 8, paths.count)])
         fetchChunks(batch) { [self] texts in
+            var hits = nameHits, total = bytes
             for body in texts {
+                total += body.count
+                hits += body.components(separatedBy: "fetchSubscriptionAction").count - 1
                 if let id = regexFirst("\"([0-9a-f]{40,})\",[^\"]{0,200}\"fetchSubscriptionAction\"", in: body)?[1] {
                     completion(id); return
                 }
@@ -862,8 +2827,18 @@ final class ClaudeClient {
                 if let id = regexFirst("\"([0-9a-f]{40,})\"[^;]{0,200}?fetchSubscriptionAction", in: body)?[1] {
                     completion(id); return
                 }
+                // dev110 looser fallbacks: shorter id, wider span, and
+                // name-before-id emit order.
+                if let id = regexFirst("\"([0-9a-f]{20,})\"[^;]{0,400}?fetchSubscriptionAction", in: body)?[1] {
+                    logLine("Muse discover: action id via loose pattern")
+                    completion(id); return
+                }
+                if let id = regexFirst("fetchSubscriptionAction[^;]{0,400}?\"([0-9a-f]{20,})\"", in: body)?[1] {
+                    logLine("Muse discover: action id via reversed pattern")
+                    completion(id); return
+                }
             }
-            findActionID(paths: paths, index: index + 8, completion: completion)
+            findActionID(paths: paths, index: index + 8, nameHits: hits, bytes: total, completion: completion)
         }
     }
 
@@ -880,7 +2855,7 @@ final class ClaudeClient {
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Dest": "empty",
             "User-Agent": kUA,
-        ], body: body, completion: completion)
+        ], body: body, probe: true, completion: completion)
     }
 
     private func isStale(status: Int, body: String) -> Bool {
@@ -892,8 +2867,91 @@ final class ClaudeClient {
         return false
     }
 
+    /// dev92 experiment: GET /api/session, the lightweight
+    /// session endpoint other muse.ai account-pool tools ping
+    /// on a cadence, merging any Set-Cookie rotation back into
+    /// their jar. Whether it renews the ~7-day server-side
+    /// session is unproven — official frontend code (checked
+    /// dev93) shows /api/session is a VM-inventory endpoint, not
+    /// a sign-in renewal action. Slots 4/5 test it while slot 3
+    /// stays untouched
+    /// as the control. Reports status, the cookies the response
+    /// tried to set (redirects included), and whether the
+    /// response was an auth bounce. Only ever called after a
+    /// successful usage fetch, so a signed-out account is never
+    /// pinged and its logged-out cookies are never merged.
+    func pingSession(completion: @escaping (Int, [HTTPCookie], Bool, String) -> Void) {
+        // Own session + recorder: a manual refresh starting a
+        // usage fetch mid-ping must not mix redirect/cookie state
+        // between the two requests.
+        let rec = RedirectRecorder()
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.httpCookieStorage = nil
+        let ping = URLSession(configuration: cfg, delegate: rec, delegateQueue: nil)
+        var req = URLRequest(url: URL(string: kOrigin + "/api/session")!)
+        req.httpMethod = "GET"
+        req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(kUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(kOrigin + "/", forHTTPHeaderField: "Referer")
+        ping.dataTask(with: req) { data, resp, _ in
+            let http = resp as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            var cookies = rec.setCookies
+            if let http { cookies += RedirectRecorder.cookies(in: http) }
+            let auth = status == 401 || status == 403
+                || rec.locations.contains { $0.hasPrefix("https://auth.muse.ai/") }
+            let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            ping.finishTasksAndInvalidate()
+            completion(status, cookies, auth, body)
+        }.resume()
+    }
+
+    /// dev93 staged renewal probe, stage 1: POST /api/auth/check
+    /// with the account mirror, exactly one manual shot. Reports
+    /// status, response cookies (attributes intact; values never
+    /// logged), auth bounce, and body shape keys only — the
+    /// access token in the body is never read into a log.
+    func authCheckProbe(completion: @escaping (Int, [HTTPCookie], Bool, [String]) -> Void) {
+        let rec = RedirectRecorder()
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        cfg.httpCookieStorage = nil
+        let probe = URLSession(configuration: cfg, delegate: rec, delegateQueue: nil)
+        var req = URLRequest(url: URL(string: kOrigin + "/api/auth/check")!)
+        req.httpMethod = "POST"
+        req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(kOrigin, forHTTPHeaderField: "Origin")
+        req.setValue(kOrigin + "/", forHTTPHeaderField: "Referer")
+        req.setValue(kSafariUA, forHTTPHeaderField: "User-Agent")
+        req.httpBody = "{}".data(using: .utf8)
+        probe.dataTask(with: req) { data, resp, _ in
+            let http = resp as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            var cookies = rec.setCookies
+            if let http { cookies += RedirectRecorder.cookies(in: http) }
+            let auth = status == 401 || status == 403
+                || rec.locations.contains { $0.hasPrefix("https://auth.muse.ai/") }
+            var keys: [String] = []
+            if let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                keys = obj.keys.sorted()
+            }
+            probe.finishTasksAndInvalidate()
+            completion(status, cookies, auth, keys)
+        }.resume()
+    }
+
     func fetchUsage(completion: @escaping (ClaudeOutcome) -> Void) {
+        pendingRotation = []
         fetchUsageOnce { [self] outcome in
+            // dev113: only an .ok outcome may merge its rotation;
+            // signed-out/failed cookies are dropped here so the
+            // healer retry also starts clean.
+            if case .ok = outcome {} else { pendingRotation = [] }
             guard let healer, Self.healable(outcome) else { completion(outcome); return }
             healer { ok in
                 if ok { self.fetchUsageOnce(completion: completion) } else { completion(outcome) }
@@ -948,6 +3006,9 @@ final class ClaudeClient {
     private func finish(status: Int, body: String, completion: @escaping (ClaudeOutcome) -> Void) {
         guard status == 200 else { completion(.failed("HTTP \(status)")); return }
         guard let usage = parse(body) else { completion(.failed(L("返回内容无法解析"))); return }
+        let rotation = pendingRotation
+        pendingRotation = []
+        if !rotation.isEmpty { onOkRotation?(rotation) }
         completion(.ok(usage))
     }
 
@@ -973,6 +3034,11 @@ final class ClaudeClient {
         }
     }
 
+    /// One-shot per process (dev80): log the subscription
+    /// payload's key names — never values — to confirm whether
+    /// the usage dict carries token fields we do not read.
+    private static var didLogPayloadKeys = false
+
     private func parse(_ body: String) -> ClaudeUsage? {
         for line in body.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let jsonText = regexFirst("^[0-9a-f]+:(\\{.*\\})\\s*$", in: String(line))?[1],
@@ -983,6 +3049,10 @@ final class ClaudeClient {
                   let usageDict = sub["usage"] as? [String: Any],
                   let pct = numVal(usageDict["percentUsed"]) else { continue }
             var u = ClaudeUsage(percentUsed: min(100, max(0, pct)))
+            if !ClaudeClient.didLogPayloadKeys {
+                ClaudeClient.didLogPayloadKeys = true
+                logLine("claude payload keys: subscription=[\(sub.keys.sorted().joined(separator: ","))] usage=[\(usageDict.keys.sorted().joined(separator: ","))]")
+            }
             if let ts = numVal(usageDict["resetsAt"]) { u.resetsAt = Date(timeIntervalSince1970: ts) }
             u.tokensLeftText = tokensLeft(sub["usageRowValueLabel"] as? String)
             if let bal = numVal(sub["topupBalance"]), let tot = numVal(sub["topupTotal"]), tot > 0 {
@@ -996,7 +3066,11 @@ final class ClaudeClient {
                 // per counter unit (documented example: 1B tokens left
                 // reads 40,000,000; both local accounts match exactly).
                 // Prefer the label's own number, else apply the 25x.
-                u.topupLeftTokens = labelTokens(sub["topupRowValueLabel"] as? String) ?? bal * 25
+                if let lt = labelTokens(sub["topupRowValueLabel"] as? String) {
+                    u.topupLeftTokens = lt; u.poolSource = "label"
+                } else {
+                    u.topupLeftTokens = bal * 25; u.poolSource = "counter"
+                }
             }
             var topupExp: Date? = nil
             var anyExp: Date? = nil
@@ -1133,14 +3207,22 @@ final class CookieWindowController: NSWindowController {
     private final class AccountControls {
         let index: Int
         let id: String
-        let nameField = NSTextField()
-        let seg = NSSegmentedControl(labels: [L("应用"), L("网页")], trackingMode: .selectOne, target: nil, action: nil)
+        let nameField = QMPanelTextField()
+        let seg = QMPanelSegmentedControl(labels: [L("应用"), L("网页")], trackingMode: .selectOne, target: nil, action: nil)
         let tv = NSTextView()
-        let modePop = NSPopUpButton()
-        let profPop = NSPopUpButton()
-        let refreshBtn = NSButton()
+        let modePop = QMPanelPopUpButton()
+        let profPop = QMPanelPopUpButton()
+        let planPop = QMPanelPopUpButton()
+        let refreshBtn = QMPanelButton()
         let status = NSTextField(labelWithString: "")
-        let deleteBtn = NSButton()
+        let deleteBtn = QMPanelButton()
+        // dev83: rows that only make sense for one Cookie source;
+        // applyCookieMode shows/hides them so irrelevant controls
+        // (the big empty paste well, the disabled Chrome profile
+        // picker) stop taking up the card.
+        var cookieSep: NSView?
+        var cookieRow: NSView?
+        var cookieWell: NSView?
         init(index: Int, id: String) { self.index = index; self.id = id }
     }
     private var accountControls: [AccountControls] = []
@@ -1152,51 +3234,161 @@ final class CookieWindowController: NSWindowController {
     var onReopenSettings: (() -> Void)?
     var onLanguage: ((String) -> Void)?
     var onChromeRefresh: ((Int, String, @escaping (String) -> Void) -> Void)?
-    private let langPop = NSPopUpButton()
-    private let thresholdField = NSTextField()
-    private let autostartSwitch = NSSwitch()
-    private let compactSwitch = NSSwitch()
-    private let barPrioritySwitch = NSSwitch()
-    private let extBrightSwitch = NSSwitch()
+    /// dev90: full usage refresh (Muse + Codex + local stats),
+    /// owned by AppDelegate; completion carries nil on success
+    /// or a user-facing failure summary.
+    var onRefreshUsage: ((@escaping (String?) -> Void) -> Void)?
+    private let langPop = QMPanelPopUpButton()
+    private let thresholdField = QMPanelTextField()
+    private let autostartSwitch = QMPanelSwitch()
+    private let compactSwitch = QMPanelSwitch()
+    private let barPrioritySwitch = QMPanelSwitch()
+    private let showClaudeIconSwitch = QMPanelSwitch()
+    private let showCodexIconSwitch = QMPanelSwitch()
+    private let extBrightSwitch = QMPanelSwitch()
+    private let webKeepAliveSwitch = QMPanelSwitch()
+    /// dev95: fired when the keep-alive pref flips, so the app
+    /// delegate can release hidden windows when it turns off.
+    var onWebKeepAliveChanged: ((Bool) -> Void)?
+    // dev87: settings migrated from the panels, bound to the
+    // same preference keys the panel controls wrote.
+    private let claudeAutoSwitch = QMPanelSwitch()
+    private let pingAutoSwitch = QMPanelSwitch()
+    private let pingAutoWeeklySwitch = QMPanelSwitch()
+    private let pingModeSeg = QMPanelSegmentedControl(
+        labels: [L("即时"), L("计划")], trackingMode: .selectOne, target: nil, action: nil)
+    private let pingPlanHourPop = QMPanelPopUpButton()
+    private let pingPlanWinPop = QMPanelPopUpButton()
+    private var pingPlanStartRow: NSStackView?
+    private var pingPlanWinRow: NSStackView?
+    private var pingPlanStartSep: NSBox?
+    private var pingPlanWinSep: NSBox?
+    private let pingPlanTotalLabel = NSTextField(labelWithString: "")
+    private let digestOnSwitch = QMPanelSwitch()
+    private let digestHourPop = QMPanelPopUpButton()
+    // dev84: usage chart + digest history live in the settings
+    // window too, reading the same stores as the Codex panel.
+    // dev96: the chart itself splits by account now, and gains a
+    // 今日 mode (per-account rows) beside the 7/30 stacked trend;
+    // default stays 7 天. Internal (not private) so the render
+    // harness can switch ranges, like usageBreakdownSeg.
+    let usageRangeSeg = QMPanelSegmentedControl(
+        labels: [L("今日"), L("7 天"), L("30 天")],
+        trackingMode: .selectOne, target: nil, action: nil)
+    // internal (not private): render harness pins a day
+    let usageChart = DailyUsageChartView()
+    /// dev96: per-account detail for the hovered/pinned day
+    /// (today by default), under the chart.
+    private let usageChartDetail = NSTextField(wrappingLabelWithString: "")
+    private let usageSummaryHead = NSTextField(labelWithString: "")
+    private let usageSummaryStack = NSStackView()
+    // dev94: breakdown has its own 今日/7天/30天 switch (default
+    // 今日), independent of the chart's 7/30 trend range; quota
+    // lines are always the current snapshot, never range-bound
+    // (Codex usage pages separate "still usable" from history).
+    // internal (not private): render harness switches range
+    let usageBreakdownSeg = QMPanelSegmentedControl(
+        labels: [L("今日"), L("7 天"), L("30 天")],
+        trackingMode: .selectOne, target: nil, action: nil)
+    /// dev94: live quota snapshot for the breakdown rows
+    /// (remaining % + reset), supplied by AppDelegate; nil in
+    /// the render harness unless it seeds fakes.
+    var liveClaudeUsageProvider: (() -> [ClaudeUsage?])?
+    var liveCodexUsageProvider: (() -> CodexUsage?)?
+    private let settingsDigestStack = NSStackView()
+    private let usageRefreshButton = QMPanelButton()
+    private let usageRefreshStatus = NSTextField(labelWithString: "")
+    // dev86: Codex-style settings shell — sidebar navigation,
+    // one page per category, dashboard metrics on the usage page.
+    private var navButtons: [QMSettingsNavButton] = []
+    private var pageStacks: [NSStackView] = []
+    private let pageTitleLabel = NSTextField(labelWithString: "")
+    private let pageSubtitleLabel = NSTextField(labelWithString: "")
+    private var settingsScroll: NSScrollView?
+    private let metricTodayValue = NSTextField(labelWithString: "—")
+    private let metricTodayCaption = NSTextField(labelWithString: "")
+    private let metricRangeValue = NSTextField(labelWithString: "—")
+    private let metricRangeCaption = NSTextField(labelWithString: "")
+    private let metricAverageValue = NSTextField(labelWithString: "—")
     var onPrefsChanged: (() -> Void)?
+    var onIconVisibilityChanged: (() -> Void)?
 
     convenience init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
-                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 640),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
         window.title = L("Muse 账号设置")
-        window.backgroundColor = .underPageBackgroundColor
+        // dev85: solid ground, not popover material. The panels
+        // are small popovers where material works; stretched over
+        // this large window it became an uneven wallpaper
+        // gradient (bright blue left, dark grey right) and text
+        // contrast died with it. Same dark key as the panels,
+        // edge-to-edge stable, scrolling does not shimmer.
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = QMPanelStyle.windowBackground
+        window.isOpaque = true
+        let backdrop = QMSettingsBackdropView()
+        backdrop.wantsLayer = true
+        window.contentView = backdrop
         self.init(window: window)
         window.center()
 
         let hint = NSTextField(wrappingLabelWithString: L("Cookie 三种来源：手动粘贴（从浏览器开发者工具复制）、自动（Chrome）（读取已登录账号，会话刷新后自动跟上）、网页窗登录（在额度环的网页窗里登录一次，自动同步）。只存本机。"))
-        hint.font = NSFont.systemFont(ofSize: 11.5)
-        hint.textColor = .secondaryLabelColor
+        hint.font = NSFont.systemFont(ofSize: 12)
+        hint.textColor = QMPanelStyle.secondaryText
 
         // dev43: one card per roster account, built in a loop.
         let accounts = claudeAccounts()
         let primaryIdx = min(max(UserDefaults.standard.integer(forKey: "qm_claude_primary"), 0), max(0, accounts.count - 1))
-        var stackViews: [NSView] = [section(header: L("通用"), card: generalCard()), hint]
+        // dev86: Codex-style shell. The old window was one long
+        // 520pt form column; Codex/ChatGPT settings are a sidebar
+        // of categories beside a titled content page, and their
+        // usage page leads with big summary numbers. Pages:
+        // general / usage dashboard / digest history / accounts.
+        func makePage(_ views: [NSView]) -> NSStackView {
+            let page = NSStackView(views: views)
+            page.orientation = .vertical
+            page.alignment = .leading
+            page.spacing = 16
+            page.translatesAutoresizingMaskIntoConstraints = false
+            for v in views {
+                v.widthAnchor.constraint(equalTo: page.widthAnchor).isActive = true
+            }
+            return page
+        }
+        let generalPage = makePage([
+            section(header: L("通用"), card: generalCard(), dot: .systemTeal),
+            section(header: "Muse", card: claudeSettingsCard(), dot: kClaudePalette[0]),
+            section(header: L("卡五小时窗口"), card: pingSettingsCard(), dot: .systemCyan),
+            section(header: L("每日小结"), card: digestSettingsCard(), dot: .systemOrange),
+        ])
+        let usagePage = makePage([usageCard()])
+        let digestPage = makePage([digestHistoryCard()])
+        var accountViews: [NSView] = [hint]
         for (i, a) in accounts.enumerated() {
             let ctl = AccountControls(index: i, id: a.id)
             accountControls.append(ctl)
-            stackViews.append(section(header: L("账号 %d", i + 1),
-                                      card: accountCard(ctl: ctl, isPrimary: i == primaryIdx, canDelete: accounts.count > 1)))
+            accountViews.append(section(header: L("账号 %d", i + 1),
+                                        card: accountCard(ctl: ctl, isPrimary: i == primaryIdx, canDelete: accounts.count > 1),
+                                        dot: kClaudePalette[i % kClaudePalette.count]))
         }
-        let addBtn = NSButton(title: L("＋ 添加账号"), target: self, action: #selector(addAccountClicked))
-        addBtn.bezelStyle = .rounded
+        let addBtn = QMPanelButton(title: L("＋ 添加账号"), target: self, action: #selector(addAccountClicked))
+        addBtn.kind = .ghost
+        addBtn.isBordered = false
+        addBtn.font = NSFont.systemFont(ofSize: 12.5)
         let addRow = NSStackView(views: [addBtn])
         addRow.orientation = .horizontal
-        stackViews.append(addRow)
-        let stack = NSStackView(views: stackViews)
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 18
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        accountViews.append(addRow)
+        let accountsPage = makePage(accountViews)
+        pageStacks = [generalPage, usagePage, digestPage, accountsPage]
 
-        let cancelBtn = NSButton(title: L("取消"), target: self, action: #selector(cancelClicked))
-        cancelBtn.bezelStyle = .rounded
-        let saveBtn = NSButton(title: L("保存"), target: self, action: #selector(saveClicked))
-        saveBtn.bezelStyle = .rounded
+        let cancelBtn = QMPanelButton(title: L("取消"), target: self, action: #selector(cancelClicked))
+        cancelBtn.isBordered = false
+        cancelBtn.font = NSFont.systemFont(ofSize: 12.5)
+        let saveBtn = QMPanelButton(title: L("保存"), target: self, action: #selector(saveClicked))
+        saveBtn.kind = .accent
+        saveBtn.isBordered = false
+        saveBtn.font = NSFont.systemFont(ofSize: 12.5)
         saveBtn.keyEquivalent = "\r"
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -1207,54 +3399,193 @@ final class CookieWindowController: NSWindowController {
         btnRow.translatesAutoresizingMaskIntoConstraints = false
 
         guard let content = window.contentView else { return }
-        // dev44: the stack lives in a scroll view. (dev45: the
-        // stack must NOT be pinned to the clip view's bottom — that
-        // made the document height a required window height and
-        // locked vertical resizing; its height comes from its own
-        // arranged subviews, the clip view scrolls the overflow.)
-        // With several
-        // account cards (dev43) it outgrows the screen, and the old
-        // fixed-fit window left the lower cards and the buttons
-        // below unreachable — no scrolling, no resizing.
+
+        // Sidebar
+        let sidebar = QMSettingsBackdropView()
+        sidebar.fillColor = QMPanelStyle.sidebarBackground
+        sidebar.wantsLayer = true
+        sidebar.translatesAutoresizingMaskIntoConstraints = false
+        let appTitle = NSTextField(labelWithString: "QuotaMeter")
+        appTitle.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        let appSub = NSTextField(labelWithString: L("设置"))
+        appSub.font = NSFont.systemFont(ofSize: 11.5)
+        appSub.textColor = QMPanelStyle.secondaryText
+        let navDefs: [(String, String)] = [
+            (L("通用"), "gearshape.fill"),
+            (L("用量统计"), "chart.bar.fill"),
+            (L("每日小结"), "clock.arrow.circlepath"),
+            (L("账号"), "person.2.fill"),
+        ]
+        var navViews: [NSView] = [appTitle, appSub]
+        for (i, def) in navDefs.enumerated() {
+            let b = QMSettingsNavButton(title: def.0, symbol: def.1,
+                                        target: self, action: #selector(navClicked(_:)))
+            b.tag = i
+            navButtons.append(b)
+            navViews.append(b)
+        }
+        let navStack = NSStackView(views: navViews)
+        navStack.orientation = .vertical
+        navStack.alignment = .leading
+        navStack.spacing = 4
+        navStack.setCustomSpacing(2, after: appTitle)
+        navStack.setCustomSpacing(18, after: appSub)
+        navStack.translatesAutoresizingMaskIntoConstraints = false
+        sidebar.addSubview(navStack)
+        let sideFoot = NSTextField(labelWithString: "Muse · Codex")
+        sideFoot.font = NSFont.systemFont(ofSize: 11)
+        sideFoot.textColor = QMPanelStyle.tertiaryText
+        sideFoot.translatesAutoresizingMaskIntoConstraints = false
+        sidebar.addSubview(sideFoot)
+        NSLayoutConstraint.activate([
+            sideFoot.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 16),
+            sideFoot.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -18),
+        ])
+        let sidebarSep = hairline()
+        sidebarSep.translatesAutoresizingMaskIntoConstraints = false
+
+        // Page header
+        pageTitleLabel.font = NSFont.systemFont(ofSize: 20, weight: .semibold)
+        pageSubtitleLabel.font = NSFont.systemFont(ofSize: 12)
+        pageSubtitleLabel.textColor = QMPanelStyle.secondaryText
+        let headerStack = NSStackView(views: [pageTitleLabel, pageSubtitleLabel])
+        headerStack.orientation = .vertical
+        headerStack.alignment = .leading
+        headerStack.spacing = 3
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
+
+        // Scrolling page area. The document is a full-width
+        // flipped container (origin 0,0) with the padded page
+        // stack pinned inside — see QMFlippedView for why the
+        // old inset-stack document shifted left and clipped.
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.documentView = stack
+        settingsScroll = scroll
+        let document = QMFlippedView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        let docStack = NSStackView(views: pageStacks)
+        docStack.orientation = .vertical
+        docStack.alignment = .leading
+        docStack.spacing = 0
+        docStack.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(docStack)
+        scroll.documentView = document
+        let bottomSep = hairline()
+        bottomSep.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(sidebar)
+        content.addSubview(sidebarSep)
+        content.addSubview(headerStack)
         content.addSubview(scroll)
+        content.addSubview(bottomSep)
         content.addSubview(btnRow)
+
+        let docWidth = docStack.widthAnchor.constraint(
+            equalTo: document.widthAnchor, constant: -56)
+        docWidth.priority = NSLayoutConstraint.Priority(750)
         NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            sidebar.topAnchor.constraint(equalTo: content.topAnchor),
+            sidebar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            sidebar.widthAnchor.constraint(equalToConstant: 196),
+            sidebarSep.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
+            sidebarSep.topAnchor.constraint(equalTo: content.topAnchor),
+            sidebarSep.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            navStack.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 16),
+            navStack.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -12),
+            navStack.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: 48),
+            headerStack.leadingAnchor.constraint(equalTo: sidebarSep.trailingAnchor, constant: 30),
+            headerStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -30),
+            headerStack.topAnchor.constraint(equalTo: content.topAnchor, constant: 26),
+            scroll.leadingAnchor.constraint(equalTo: sidebarSep.trailingAnchor),
             scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: content.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: btnRow.topAnchor, constant: -16),
-            stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor, constant: -20),
-            stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor, constant: 18),
-            btnRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            btnRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            scroll.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 14),
+            scroll.bottomAnchor.constraint(equalTo: bottomSep.topAnchor),
+            bottomSep.leadingAnchor.constraint(equalTo: sidebarSep.trailingAnchor),
+            bottomSep.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            bottomSep.bottomAnchor.constraint(equalTo: btnRow.topAnchor, constant: -12),
+            btnRow.leadingAnchor.constraint(equalTo: sidebarSep.trailingAnchor, constant: 30),
+            btnRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -30),
             btnRow.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18),
-            hint.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            docStack.topAnchor.constraint(equalTo: document.topAnchor, constant: 6),
+            docStack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -28),
+            docStack.centerXAnchor.constraint(equalTo: document.centerXAnchor),
+            docStack.leadingAnchor.constraint(greaterThanOrEqualTo: document.leadingAnchor, constant: 28),
+            docStack.trailingAnchor.constraint(lessThanOrEqualTo: document.trailingAnchor, constant: -28),
+            docStack.widthAnchor.constraint(lessThanOrEqualToConstant: 640),
+            docWidth,
         ])
-        for v in stack.arrangedSubviews where v !== hint {
-            v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        for page in pageStacks {
+            page.widthAnchor.constraint(equalTo: docStack.widthAnchor).isActive = true
         }
-        content.layoutSubtreeIfNeeded()
-        let fitHeight = stack.fittingSize.height + 16 + 30 + 36
-        let maxHeight = (NSScreen.main?.visibleFrame.height ?? 900) - 40
-        window.setContentSize(NSSize(width: 460, height: min(max(fitHeight, 320), maxHeight)))
-        window.minSize = NSSize(width: 460, height: 320)
+        for b in navButtons {
+            b.widthAnchor.constraint(equalTo: navStack.widthAnchor).isActive = true
+        }
+        window.setContentSize(NSSize(width: 860, height: 640))
+        window.minSize = NSSize(width: 820, height: 540)
+        selectSettingsPage(1)
     }
 
-    /// A System-Settings-style section: small bold header above the card.
-    private func section(header: String, card: NSView) -> NSStackView {
+    @objc private func navClicked(_ sender: NSButton) {
+        selectSettingsPage(sender.tag)
+    }
+
+    /// Switch the visible settings page (sidebar navigation).
+    /// Internal (not private) so the offscreen render harness can
+    /// photograph every page without a live window.
+    func selectSettingsPage(_ index: Int) {
+        let titles = [L("通用"), L("用量统计"), L("每日小结"), L("账号")]
+        let subtitles = [
+            L("语言、提醒与启动偏好"),
+            L("Muse 估算与 Codex 日志的每日金额"),
+            L("已发送小结的历史记录"),
+            L("Muse 账号与 Cookie 来源"),
+        ]
+        guard pageStacks.indices.contains(index) else { return }
+        for (i, page) in pageStacks.enumerated() { page.isHidden = i != index }
+        for (i, b) in navButtons.enumerated() { b.isSelectedItem = i == index }
+        pageTitleLabel.stringValue = titles[index]
+        pageSubtitleLabel.stringValue = subtitles[index]
+        if index == 1 { reloadUsageChart() }
+        if index == 2 { reloadSettingsDigestHistory() }
+        window?.contentView?.layoutSubtreeIfNeeded()
+        if let scroll = settingsScroll {
+            scroll.contentView.scroll(to: .zero)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
+    /// A section header above its card, in the panels' visual
+    /// language (dev83: 11 semibold secondary, same as the
+    /// panels' sectionHead — was 13 bold, which made this
+    /// window read as a different app).
+    private func section(header: String, card: NSView, dot: NSColor? = nil) -> NSStackView {
         let head = NSTextField(labelWithString: header)
-        head.font = NSFont.systemFont(ofSize: 13, weight: .bold)
-        let s = NSStackView(views: [head, card])
+        head.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        head.textColor = QMPanelStyle.secondaryText
+        var headViews: [NSView] = []
+        if let dot {
+            let dotView = NSView()
+            dotView.wantsLayer = true
+            dotView.layer?.cornerRadius = 3.5
+            dotView.layer?.backgroundColor = dot.cgColor
+            dotView.widthAnchor.constraint(equalToConstant: 7).isActive = true
+            dotView.heightAnchor.constraint(equalToConstant: 7).isActive = true
+            headViews.append(dotView)
+        }
+        headViews.append(head)
+        let headRow = NSStackView(views: headViews)
+        headRow.orientation = .horizontal
+        headRow.alignment = .centerY
+        headRow.spacing = 6
+        let s = NSStackView(views: [headRow, card])
         s.orientation = .vertical
         s.alignment = .leading
-        s.spacing = 7
+        s.spacing = 6
         card.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
         return s
     }
@@ -1264,16 +3595,44 @@ final class CookieWindowController: NSWindowController {
     /// light-mode value forever — the settings cards stayed white in
     /// dark mode while their labels turned white and vanished.
     private final class ThemedCard: NSView {
-        var fillColor: NSColor = .textBackgroundColor
-        var corner: CGFloat = 10
+        var fillColor: NSColor = QMPanelStyle.cardFill
+        var corner: CGFloat = QMPanelStyle.cardCorner
         override var wantsUpdateLayer: Bool { true }
         override func updateLayer() {
             guard let layer = layer else { return }
             layer.cornerRadius = corner
             layer.backgroundColor = fillColor.cgColor
             layer.borderWidth = 0.5
-            layer.borderColor = NSColor.separatorColor.cgColor
+            layer.borderColor = QMPanelStyle.cardBorder.cgColor
         }
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            needsDisplay = true
+            layer?.setNeedsDisplay()
+        }
+    }
+
+    /// Wrap an inner stack in a panel-style card (12/10 insets,
+    /// the same rhythm as the account cards).
+    private func makeCard(_ inner: NSStackView, fullWidth: [NSView]) -> NSView {
+        inner.orientation = .vertical
+        inner.alignment = .leading
+        inner.spacing = 10
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        for v in fullWidth { v.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true }
+        for v in inner.arrangedSubviews where v is NSBox {
+            v.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
+        }
+        let card = ThemedCard()
+        card.wantsLayer = true
+        card.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+        ])
+        return card
     }
 
     private func hairline() -> NSBox {
@@ -1282,17 +3641,32 @@ final class CookieWindowController: NSWindowController {
         return line
     }
 
-    private func row(label text: String, control: NSView) -> NSStackView {
+    private func row(label text: String, detail: String? = nil, control: NSView) -> NSStackView {
         let label = NSTextField(labelWithString: text)
-        label.font = NSFont.systemFont(ofSize: 13)
-        label.widthAnchor.constraint(equalToConstant: 108).isActive = true
+        label.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        label.cell?.wraps = true
+        label.maximumNumberOfLines = 2
+        label.lineBreakMode = .byWordWrapping
+        var labelViews: [NSView] = [label]
+        if let detail {
+            let d = NSTextField(wrappingLabelWithString: detail)
+            d.font = NSFont.systemFont(ofSize: 11)
+            d.textColor = QMPanelStyle.secondaryText
+            labelViews.append(d)
+        }
+        let labelStack = NSStackView(views: labelViews)
+        labelStack.orientation = .vertical
+        labelStack.alignment = .leading
+        labelStack.spacing = 2
+        labelStack.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        labelStack.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
         let gap = NSView()
         gap.setContentHuggingPriority(.defaultLow, for: .horizontal)
         gap.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let row = NSStackView(views: [label, gap, control])
+        let row = NSStackView(views: [labelStack, gap, control])
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 8
+        row.spacing = 12
         return row
     }
 
@@ -1301,10 +3675,14 @@ final class CookieWindowController: NSWindowController {
     /// of a System Settings pane.
     private func accountCard(ctl: AccountControls, isPrimary: Bool, canDelete: Bool) -> NSView {
         let nameField = ctl.nameField, seg = ctl.seg, tv = ctl.tv
-        let modePop = ctl.modePop, profPop = ctl.profPop, refreshBtn = ctl.refreshBtn, status = ctl.status
+        let modePop = ctl.modePop, profPop = ctl.profPop, refreshBtn = ctl.refreshBtn, status = ctl.status, planPop = ctl.planPop
         nameField.placeholderString = L("可留空")
         nameField.stringValue = UserDefaults.standard.string(forKey: "qm_claude_name_" + ctl.id) ?? ""
-        nameField.widthAnchor.constraint(equalToConstant: 230).isActive = true
+        nameField.font = NSFont.systemFont(ofSize: 12.5)
+        nameField.isBordered = false
+        nameField.drawsBackground = false
+        nameField.focusRingType = .none
+        nameField.widthAnchor.constraint(equalToConstant: 300).isActive = true
         let nameRow = row(label: L("名称"), control: nameField)
 
         // Only the primary account may open in the Muse app (it
@@ -1312,13 +3690,28 @@ final class CookieWindowController: NSWindowController {
         // segment is disabled and an inherited "app" value displays
         // as web, matching the effective behaviour.
         let storedSurface = UserDefaults.standard.string(forKey: "qm_claude_surface_" + ctl.id) ?? (ctl.id == "a1" ? "app" : "web")
+        seg.font = NSFont.systemFont(ofSize: 12.5)
         seg.selectedSegment = (storedSurface == "app" && isPrimary) ? 0 : 1
         if !isPrimary { seg.setEnabled(false, forSegment: 0) }
         let openRow = row(label: L("打开方式"), control: seg)
 
+        // Plan tier (dev80): only feeds the digest's token
+        // estimate; defaults to Free.
+        planPop.font = NSFont.systemFont(ofSize: 12.5)
+        planPop.isBordered = false
+        planPop.addItems(withTitles: ["Free", "Power", "Maximum"])
+        let savedPlan = UserDefaults.standard.string(forKey: "qm_claude_plan_" + ctl.id) ?? "free"
+        planPop.selectItem(at: ["free", "power", "maximum"].firstIndex(of: savedPlan) ?? 0)
+        planPop.widthAnchor.constraint(greaterThanOrEqualToConstant: 132).isActive = true
+        let planRow = row(label: L("档位"), control: planPop)
+
         // Cookie source: manual paste, automatic import from the
         // Chrome profile this account is bound to, or the account's
         // own web window (dev43).
+        modePop.font = NSFont.systemFont(ofSize: 12.5)
+        modePop.isBordered = false
+        profPop.font = NSFont.systemFont(ofSize: 12.5)
+        profPop.isBordered = false
         modePop.addItems(withTitles: [L("手动粘贴"), L("自动（Chrome）"), L("网页窗登录")])
         let mode = claudeCookieMode(ctl.index)
         modePop.selectItem(at: mode == "auto" ? 1 : (mode == "web" ? 2 : 0))
@@ -1329,23 +3722,32 @@ final class CookieWindowController: NSWindowController {
            let idx = chromeProfiles.firstIndex(where: { $0.dir == saved }) {
             profPop.selectItem(at: idx)
         }
-        refreshBtn.bezelStyle = .rounded
+        refreshBtn.isBordered = false
+        refreshBtn.font = NSFont.systemFont(ofSize: 12.5)
         refreshBtn.target = self
         refreshBtn.action = #selector(refreshChromeClicked(_:))
+        modePop.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+        profPop.widthAnchor.constraint(lessThanOrEqualToConstant: 140).isActive = true
+        profPop.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        modePop.setContentCompressionResistancePriority(.required, for: .horizontal)
+        refreshBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         let srcControls = NSStackView(views: [modePop, profPop, refreshBtn])
         srcControls.orientation = .horizontal
         srcControls.spacing = 6
         let sourceRow = row(label: L("Cookie 来源"), control: srcControls)
-        status.font = NSFont.systemFont(ofSize: 11)
-        status.textColor = .tertiaryLabelColor
-        applyCookieMode(ctl)
+        status.font = NSFont.systemFont(ofSize: 11.5)
+        status.textColor = QMPanelStyle.secondaryText
+        status.cell?.wraps = true
+        status.maximumNumberOfLines = 0
+        status.lineBreakMode = .byWordWrapping
+        status.isHidden = true
 
         let cookieLabel = NSTextField(labelWithString: "Cookie")
         cookieLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        cookieLabel.textColor = .secondaryLabelColor
+        cookieLabel.textColor = QMPanelStyle.secondaryText
         let cookieHint = NSTextField(labelWithString: L("留空表示不改"))
         cookieHint.font = NSFont.systemFont(ofSize: 11)
-        cookieHint.textColor = .tertiaryLabelColor
+        cookieHint.textColor = QMPanelStyle.tertiaryText
         let cookieGap = NSView()
         cookieGap.setContentHuggingPriority(.defaultLow, for: .horizontal)
         cookieGap.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1359,11 +3761,13 @@ final class CookieWindowController: NSWindowController {
         scroll.drawsBackground = false
         tv.isRichText = false
         tv.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        tv.textContainerInset = NSSize(width: 5, height: 5)
+        // dev83: wider side inset so the overlay scroller's lane
+        // does not cover pasted text at the right edge.
+        tv.textContainerInset = NSSize(width: 8, height: 5)
         tv.drawsBackground = false
         scroll.documentView = tv
         let well = ThemedCard()
-        well.fillColor = .controlBackgroundColor
+        well.fillColor = QMPanelStyle.insetFill
         well.corner = 8
         well.wantsLayer = true
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -1376,13 +3780,17 @@ final class CookieWindowController: NSWindowController {
             well.heightAnchor.constraint(equalToConstant: 62),
         ])
 
-        var innerViews: [NSView] = [nameRow, hairline(), openRow, hairline(), sourceRow, status, hairline(), cookieRow, well]
-        var fullWidth: [NSView] = [nameRow, openRow, sourceRow, status, cookieRow, well]
+        let cookieSep = hairline()
+        ctl.cookieSep = cookieSep
+        ctl.cookieRow = cookieRow
+        ctl.cookieWell = well
+        var innerViews: [NSView] = [nameRow, hairline(), openRow, hairline(), planRow, hairline(), sourceRow, status, cookieSep, cookieRow, well]
+        var fullWidth: [NSView] = [nameRow, openRow, planRow, sourceRow, status, cookieRow, well]
         if canDelete {
             ctl.deleteBtn.title = L("删除账号")
-            ctl.deleteBtn.bezelStyle = .rounded
-            ctl.deleteBtn.font = NSFont.systemFont(ofSize: 12)
-            ctl.deleteBtn.contentTintColor = .systemRed
+            ctl.deleteBtn.isBordered = false
+            ctl.deleteBtn.kind = .danger
+            ctl.deleteBtn.font = NSFont.systemFont(ofSize: 12.5)
             ctl.deleteBtn.tag = ctl.index
             ctl.deleteBtn.target = self
             ctl.deleteBtn.action = #selector(deleteAccountClicked(_:))
@@ -1398,7 +3806,7 @@ final class CookieWindowController: NSWindowController {
         let inner = NSStackView(views: innerViews)
         inner.orientation = .vertical
         inner.alignment = .leading
-        inner.spacing = 10
+        inner.spacing = 8
         inner.translatesAutoresizingMaskIntoConstraints = false
         for v in fullWidth {
             v.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true
@@ -1411,15 +3819,476 @@ final class CookieWindowController: NSWindowController {
         card.wantsLayer = true
         card.addSubview(inner)
         NSLayoutConstraint.activate([
-            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
-            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+        ])
+        // dev83: mode-dependent visibility needs the cookie rows
+        // built first, so it runs here instead of mid-build.
+        applyCookieMode(ctl)
+        return card
+    }
+
+
+    /// 用量统计 card (dev84): stacked daily-cost bars with a
+    /// 7/30-day switch and per-account totals, in the same card
+    /// and capsule language as everything else in this window.
+    /// One dashboard metric card: small label, big number,
+    /// caption — the summary row Codex's usage page leads with.
+    private func metricCard(title: NSTextField, value: NSTextField,
+                            caption: NSTextField) -> NSView {
+        title.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        title.textColor = QMPanelStyle.secondaryText
+        value.font = NSFont.monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
+        caption.font = NSFont.systemFont(ofSize: 11)
+        caption.textColor = QMPanelStyle.tertiaryText
+        caption.lineBreakMode = .byTruncatingTail
+        let inner = NSStackView(views: [title, value, caption])
+        inner.orientation = .vertical
+        inner.alignment = .leading
+        inner.spacing = 3
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        let card = ThemedCard()
+        card.wantsLayer = true
+        card.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
         ])
         return card
     }
 
+    /// 用量统计 page (dev84, dashboard form dev86): metric cards,
+    /// daily-cost chart card, per-account breakdown card.
+    private func usageCard() -> NSView {
+        let todayTitle = NSTextField(labelWithString: L("今日"))
+        let averageTitle = NSTextField(labelWithString: L("日均"))
+        let averageCaption = NSTextField(labelWithString: L("有记录的日子"))
+        let metricRow = NSStackView(views: [
+            metricCard(title: todayTitle, value: metricTodayValue, caption: metricTodayCaption),
+            metricCard(title: metricRangeCaption, value: metricRangeValue,
+                       caption: NSTextField(labelWithString: L("Muse 估算 + Codex 日志"))),
+            metricCard(title: averageTitle, value: metricAverageValue, caption: averageCaption),
+        ])
+        metricRow.orientation = .horizontal
+        metricRow.spacing = 12
+        metricRow.distribution = .fillEqually
+
+        let title = NSTextField(labelWithString: L("每日金额"))
+        title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        usageRangeSeg.font = NSFont.systemFont(ofSize: 12)
+        usageRangeSeg.selectedSegment = 1 // dev96: default 7 天 trend
+        usageRangeSeg.target = self
+        usageRangeSeg.action = #selector(usageRangeChanged)
+        usageRangeSeg.widthAnchor.constraint(equalToConstant: 190).isActive = true
+        usageRefreshButton.title = L("↻ 刷新")
+        usageRefreshButton.target = self
+        usageRefreshButton.action = #selector(usageRefreshClicked)
+        usageRefreshButton.isBordered = false
+        usageRefreshButton.font = NSFont.systemFont(ofSize: 12)
+        usageRefreshStatus.font = NSFont.systemFont(ofSize: 11)
+        usageRefreshStatus.textColor = QMPanelStyle.secondaryText
+        usageRefreshStatus.alignment = .right
+        usageRefreshStatus.lineBreakMode = .byTruncatingTail
+        usageRefreshStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let gap = NSView()
+        gap.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        gap.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let topRow = NSStackView(views: [title, gap, usageRefreshStatus,
+                                         usageRefreshButton, usageRangeSeg])
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 8
+        usageChart.translatesAutoresizingMaskIntoConstraints = false
+        // dev96: +24 for the account legend / 今日 rows to breathe.
+        usageChart.heightAnchor.constraint(equalToConstant: 224).isActive = true
+        usageChart.onDetailChanged = { [weak self] point in
+            self?.updateUsageChartDetail(point)
+        }
+        usageChartDetail.font = NSFont.systemFont(ofSize: 11.5)
+        usageChartDetail.textColor = QMPanelStyle.secondaryText
+        usageChartDetail.maximumNumberOfLines = 2
+        usageChartDetail.lineBreakMode = .byWordWrapping
+        // Reserve two lines so hovering between days never makes
+        // the card (and the page below it) jump.
+        usageChartDetail.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        let chartInner = NSStackView(views: [topRow, usageChart, usageChartDetail])
+        let chartCard = makeCard(chartInner,
+                                 fullWidth: [topRow, usageChart, usageChartDetail])
+
+        usageSummaryHead.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        usageBreakdownSeg.font = NSFont.systemFont(ofSize: 12)
+        usageBreakdownSeg.selectedSegment = 0
+        usageBreakdownSeg.target = self
+        usageBreakdownSeg.action = #selector(usageBreakdownRangeChanged)
+        usageBreakdownSeg.widthAnchor.constraint(equalToConstant: 190).isActive = true
+        let breakdownGap = NSView()
+        breakdownGap.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        breakdownGap.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let breakdownHeadRow = NSStackView(
+            views: [usageSummaryHead, breakdownGap, usageBreakdownSeg])
+        breakdownHeadRow.orientation = .horizontal
+        breakdownHeadRow.alignment = .centerY
+        breakdownHeadRow.spacing = 8
+        usageSummaryStack.orientation = .vertical
+        usageSummaryStack.alignment = .leading
+        usageSummaryStack.spacing = 10
+        let breakdownInner = NSStackView(views: [breakdownHeadRow, usageSummaryStack])
+        let breakdownCard = makeCard(breakdownInner,
+                                     fullWidth: [breakdownHeadRow, usageSummaryStack])
+
+        let page = NSStackView(views: [metricRow, chartCard, breakdownCard])
+        page.orientation = .vertical
+        page.alignment = .leading
+        page.spacing = 16
+        for v in page.arrangedSubviews {
+            v.widthAnchor.constraint(equalTo: page.widthAnchor).isActive = true
+        }
+        reloadUsageChart()
+        return page
+    }
+
+    /// 每日小结 page (dev86 cards): a header row with the test-
+    /// notification button, then one card per sent digest. The
+    /// page itself scrolls, so no nested scroll view.
+    private func digestHistoryCard() -> NSView {
+        settingsDigestStack.orientation = .vertical
+        settingsDigestStack.alignment = .leading
+        settingsDigestStack.spacing = 12
+        reloadSettingsDigestHistory()
+        return settingsDigestStack
+    }
+
+    /// Fire a notification with the digest identifier prefix so
+    /// clicking it exercises the real jump (settings window,
+    /// 每日小结 page) on demand instead of at 23:00.
+    @objc private func sendTestDigestNotification() {
+        qmSendNotification(
+            id: "digest-test-\(Int(Date().timeIntervalSince1970))",
+            title: L("额度环每日小结"),
+            body: L("测试通知，点开应打开设置窗的每日小结页"))
+    }
+
+    /// Refresh both dev84 sections from the shared stores. Called
+    /// on open and whenever new data lands while the window is up.
+    func reloadUsageSections() {
+        reloadUsageChart()
+        reloadSettingsDigestHistory()
+    }
+
+    @objc private func usageRangeChanged() { reloadUsageChart() }
+
+    @objc private func usageBreakdownRangeChanged() { reloadUsageChart() }
+
+    /// dev90: the usage page owns a real refresh button. It does
+    /// not merely redraw local records — AppDelegate refetches
+    /// Muse and Codex, recomputes today's rows, rewrites the
+    /// widget snapshot and reloads widget timelines. Busy and
+    /// failure states are shown here, never silent.
+    @objc private func usageRefreshClicked() {
+        guard let onRefreshUsage else {
+            setUsageRefreshState(busy: false,
+                                 message: L("刷新失败：%@", L("用量刷新不可用")),
+                                 isError: true)
+            return
+        }
+        setUsageRefreshState(busy: true, message: L("正在刷新…"))
+        onRefreshUsage { _ in }
+    }
+
+    func setUsageRefreshState(busy: Bool, message: String?, isError: Bool = false) {
+        usageRefreshButton.isEnabled = !busy
+        usageRefreshButton.title = busy ? L("刷新中…") : L("↻ 刷新")
+        usageRefreshStatus.stringValue = message ?? ""
+        usageRefreshStatus.textColor = isError ? .systemRed : QMPanelStyle.secondaryText
+        usageRefreshStatus.toolTip = message
+        window?.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    /// dev96: detail line under the chart — the hovered/pinned
+    /// day (today by default) split by account, identity dot +
+    /// amount + share per account, Codex last.
+    private func updateUsageChartDetail(_ point: DailyUsagePoint?) {
+        guard let p = point else {
+            usageChartDetail.stringValue = ""
+            return
+        }
+        let head = (p.day == qmDayString() ? L("今日") + " " : "")
+            + String(p.day.suffix(5)) + " · " + L("合计") + " "
+            + fmtMoneyRange(claudeHigh: p.claudeCost, exact: p.codexCost) + "    "
+        let attr = NSMutableAttributedString(
+            string: head,
+            attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
+                .foregroundColor: NSColor.labelColor,
+            ])
+        // 今日 rows already list every account; the detail line
+        // there reports the Muse/Codex cut instead of repeating.
+        if usageChart.rangeDays == 1 {
+            attr.append(NSAttributedString(
+                string: "Muse " + fmtMoneyRange(claudeHigh: p.claudeCost)
+                    + " · Codex " + fmtMoney(p.codexCost),
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular),
+                    .foregroundColor: QMPanelStyle.secondaryText,
+                ]))
+            usageChartDetail.attributedStringValue = attr
+            return
+        }
+        let shown = p.segments.filter { $0.cost > 0.004 }
+        if shown.isEmpty {
+            attr.append(NSAttributedString(
+                string: L("当日无记录"),
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 11.5),
+                    .foregroundColor: QMPanelStyle.secondaryText,
+                ]))
+        }
+        for (i, seg) in shown.enumerated() {
+            if i > 0 {
+                attr.append(NSAttributedString(
+                    string: " · ",
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 11.5),
+                        .foregroundColor: QMPanelStyle.tertiaryText,
+                    ]))
+            }
+            attr.append(NSAttributedString(
+                string: "●\u{00A0}",
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 9),
+                    .foregroundColor: seg.color,
+                ]))
+            let share = p.total > 0.004
+                ? String(format: "\u{00A0}(%.0f%%)", seg.cost / p.total * 100)
+                : ""
+            attr.append(NSAttributedString(
+                string: seg.name.map { String($0) }
+                    .joined(separator: "\u{2060}")
+                    + "\u{00A0}" + fmtMoney(seg.cost) + share,
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular),
+                    .foregroundColor: QMPanelStyle.secondaryText,
+                ]))
+        }
+        usageChartDetail.attributedStringValue = attr
+    }
+
+    private func reloadUsageChart() {
+        let range = [1, 7, 30][min(max(usageRangeSeg.selectedSegment, 0), 2)]
+        usageChart.rangeDays = range
+        let points = dailyUsagePoints(range: range)
+        usageChart.points = points
+        updateUsageChartDetail(usageChart.detailPoint)
+        let todayPoint = points.last { $0.day == qmDayString() }
+        metricTodayValue.stringValue = fmtMoney(todayPoint?.total ?? 0)
+        metricTodayCaption.stringValue =
+            "Muse " + fmtMoney(todayPoint?.claudeCost ?? 0)
+            + " · Codex " + fmtMoney(todayPoint?.codexCost ?? 0)
+        // dev96: in 今日 mode the middle/average cards keep the
+        // 7-day figures — a "近 1 天合计" card would just repeat
+        // the 今日 card and a one-day average means nothing.
+        let metricRange = range == 1 ? 7 : range
+        let metricPoints = range == 1 ? dailyUsagePoints(range: 7) : points
+        metricRangeCaption.stringValue = L("近 %d 天合计", metricRange)
+        metricRangeValue.stringValue = fmtMoney(metricPoints.reduce(0) { $0 + $1.total })
+        let recorded = metricPoints.filter { $0.total > 0 }
+        metricAverageValue.stringValue = recorded.isEmpty
+            ? "—"
+            : fmtMoney(recorded.reduce(0) { $0 + $1.total } / Double(recorded.count))
+        usageSummaryHead.stringValue = L("账号拆解")
+        for v in usageSummaryStack.arrangedSubviews {
+            usageSummaryStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        // dev94: breakdown range （今日/7/30) is its own switch;
+        // the chart above keeps the 7/30 trend range. Today's
+        // breakdown total and today's chart bar read the same
+        // store, so they reconcile by construction.
+        let breakdownRange = [1, 7, 30][min(max(usageBreakdownSeg.selectedSegment, 0), 2)]
+        let summaries = dailyUsageSummaries(range: breakdownRange)
+        for (idx, sum) in summaries.enumerated() {
+            usageSummaryStack.addArrangedSubview(
+                usageSummaryRow(sum, index: idx, range: breakdownRange))
+        }
+        let total = summaries.reduce(0) { $0 + $1.cost }
+        let claudeTotal = summaries.filter { $0.id != "__codex" }
+            .reduce(0) { $0 + $1.cost }
+        let codexTotal = summaries.first { $0.id == "__codex" }?.cost ?? 0
+        let totalRow = usageSummaryRow(
+            DailyUsageSummary(id: "__total", name: L("合计"), cost: total), index: -1,
+            range: breakdownRange,
+            totalDetail: "Muse " + fmtMoneyRange(claudeHigh: claudeTotal)
+                + " · Codex " + fmtMoney(codexTotal),
+            costText: fmtMoneyRange(claudeHigh: claudeTotal, exact: codexTotal))
+        usageSummaryStack.addArrangedSubview(totalRow)
+        for v in usageSummaryStack.arrangedSubviews {
+            v.widthAnchor.constraint(equalTo: usageSummaryStack.widthAnchor).isActive = true
+        }
+    }
+
+    /// dev94 row: line 1 = period consumption (quota points /
+    /// pool / tokens) beside the estimated money — never money
+    /// alone; line 2 = current quota snapshot （剩 % + reset
+    /// countdown, pool mode shows pool left + weekly recovery),
+    /// always live regardless of the breakdown range. The bar
+    /// is remaining quota (Codex meter convention), not cost
+    /// share, so its length answers "still usable".
+    private func usageSummaryRow(_ sum: DailyUsageSummary, index: Int,
+                                 range: Int = 1,
+                                 totalDetail: String? = nil,
+                                 costText: String? = nil) -> NSStackView {
+        let isCodex = sum.id == "__codex"
+        let isTotal = sum.id == "__total"
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3.5
+        let rosterIdx = claudeAccounts().firstIndex { $0.id == sum.id }
+        let dotColor: NSColor = isTotal ? .clear
+            : (isCodex ? .systemTeal
+               : kClaudePalette[(rosterIdx ?? max(index, 0)) % kClaudePalette.count])
+        dot.layer?.backgroundColor = dotColor.cgColor
+        dot.widthAnchor.constraint(equalToConstant: 7).isActive = true
+        dot.heightAnchor.constraint(equalToConstant: 7).isActive = true
+        let name = NSTextField(labelWithString: sum.name)
+        name.font = NSFont.systemFont(ofSize: 12.5, weight: isTotal ? .semibold : .regular)
+        name.lineBreakMode = .byTruncatingTail
+        name.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        var detail = ""
+        if isTotal {
+            detail = totalDetail ?? ""
+        } else if isCodex {
+            detail = (range == 1 ? L("今日 %@ tokens", fmtTokens(sum.tokens))
+                                 : L("近 %d 天 %@ tokens", range, fmtTokens(sum.tokens)))
+        } else if let w = sum.weekPct {
+            let used = fmtPct(w) + (sum.weekPctPartial ? "+" : "")
+            detail = range == 1 ? L("今日用 %@", used)
+                                : L("近 %d 天用 %@", range, used)
+            if sum.poolTokens > 0 {
+                detail += " · " + L("池 %@", fmtTokens(Int(sum.poolTokens)))
+            }
+        } else if sum.poolTokens > 0 {
+            detail = (range == 1 ? L("今日池 %@", fmtTokens(Int(sum.poolTokens)))
+                                 : L("近 %d 天池 %@", range, fmtTokens(Int(sum.poolTokens))))
+        } else {
+            detail = L("消耗未知")
+        }
+        let detailLabel = NSTextField(labelWithString: detail)
+        detailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        detailLabel.textColor = QMPanelStyle.secondaryText
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let gap = NSView()
+        gap.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        gap.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // dev102: Claude money is an estimate band (cache share
+        // unknown); Codex log cost stays a point value.
+        let cost = NSTextField(labelWithString: costText
+            ?? (isCodex ? fmtMoney(sum.cost) : fmtMoneyRange(claudeHigh: sum.cost)))
+        cost.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        cost.alignment = .right
+        let row = NSStackView(views: [dot, name, detailLabel, gap, cost])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 7
+        if isTotal { return row }
+        // Live quota line + remaining bar.
+        var quota = ""
+        var remainingFrac: CGFloat? = nil
+        if isCodex {
+            if let u = liveCodexUsageProvider?() {
+                var parts: [String] = []
+                if let r = u.sessionRemaining {
+                    parts.append(L("会话剩 %d%%", Int(r.rounded())))
+                }
+                if let r = u.weeklyRemaining {
+                    parts.append(L("每周剩 %d%%", Int(r.rounded())))
+                    remainingFrac = CGFloat(min(max(r, 0), 100) / 100)
+                }
+                if let reset = u.weeklyReset {
+                    parts.append(L("%@ 重置（还有 %@）", fmtReset(reset),
+                                   compactCountdown(reset.timeIntervalSinceNow)))
+                }
+                quota = parts.joined(separator: " · ")
+            }
+        } else if let idx = rosterIdx,
+                  let live = liveClaudeUsageProvider?(),
+                  live.indices.contains(idx), let u = live[idx] {
+            if u.remaining <= 0, let poolLeft = u.topupLeftTokens {
+                quota = L("池剩 %@", fmtPoolTokens(poolLeft))
+                if let r = u.resetsAt {
+                    quota += " · " + L("周额度 %@ 恢复（还有 %@）", fmtReset(r),
+                                        compactCountdown(r.timeIntervalSinceNow))
+                }
+                if let usedPct = u.topupUsedPct {
+                    remainingFrac = CGFloat(min(max(100 - usedPct, 0), 100) / 100)
+                }
+            } else {
+                quota = L("剩 %d%%", Int(u.remaining.rounded()))
+                if let r = u.resetsAt {
+                    quota += " · " + L("%@ 重置（还有 %@）", fmtReset(r),
+                                        compactCountdown(r.timeIntervalSinceNow))
+                }
+                remainingFrac = CGFloat(min(max(u.remaining, 0), 100) / 100)
+            }
+        }
+        if quota.isEmpty { quota = L("剩 —") }
+        let quotaLabel = NSTextField(labelWithString: quota)
+        quotaLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        quotaLabel.textColor = QMPanelStyle.tertiaryText
+        quotaLabel.lineBreakMode = .byTruncatingTail
+        quotaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let quotaSpacer = NSView()
+        quotaSpacer.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        let quotaRow = NSStackView(views: [quotaSpacer, quotaLabel])
+        quotaRow.orientation = .horizontal
+        quotaRow.alignment = .centerY
+        quotaRow.spacing = 7
+        let bar = QMProportionBarView()
+        bar.barColor = dotColor
+        bar.fraction = remainingFrac ?? 0
+        let wrap = NSStackView(views: [row, quotaRow, bar])
+        wrap.orientation = .vertical
+        wrap.alignment = .leading
+        wrap.spacing = 4
+        row.widthAnchor.constraint(equalTo: wrap.widthAnchor).isActive = true
+        quotaRow.widthAnchor.constraint(equalTo: wrap.widthAnchor).isActive = true
+        bar.widthAnchor.constraint(equalTo: wrap.widthAnchor).isActive = true
+        return wrap
+    }
+
+    private func reloadSettingsDigestHistory() {
+        for v in settingsDigestStack.arrangedSubviews {
+            settingsDigestStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        let title = NSTextField(labelWithString: L("历史记录"))
+        title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        let testBtn = QMPanelButton(title: L("发送测试通知"), target: self,
+                                    action: #selector(sendTestDigestNotification))
+        testBtn.font = NSFont.systemFont(ofSize: 12)
+        let gap = NSView()
+        gap.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        gap.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let head = NSStackView(views: [title, gap, testBtn])
+        head.orientation = .horizontal
+        head.alignment = .centerY
+        head.spacing = 8
+        settingsDigestStack.addArrangedSubview(head)
+        let cards = digestCardsStack(compact: false)
+        settingsDigestStack.addArrangedSubview(cards)
+        for v in settingsDigestStack.arrangedSubviews {
+            v.widthAnchor.constraint(equalTo: settingsDigestStack.widthAnchor).isActive = true
+        }
+    }
+
     private func generalCard() -> NSView {
+        langPop.font = NSFont.systemFont(ofSize: 12.5)
+        langPop.isBordered = false
         langPop.removeAllItems()
         for t in [L("跟随系统"), "中文", "English", "日本語"] {
             langPop.menu?.addItem(NSMenuItem(title: t, action: nil, keyEquivalent: ""))
@@ -1429,47 +4298,75 @@ final class CookieWindowController: NSWindowController {
         langPop.selectItem(at: codes.firstIndex(of: cur) ?? 0)
         langPop.target = self
         langPop.action = #selector(langChanged)
-        let langRow = row(label: L("语言"), control: langPop)
+        langPop.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+        let langRow = row(label: L("语言"), detail: L("界面显示语言"), control: langPop)
 
         thresholdField.stringValue = "\(UserDefaults.standard.object(forKey: "qm_low_threshold") as? Int ?? 15)"
+        thresholdField.font = NSFont.systemFont(ofSize: 12.5)
+        thresholdField.isBordered = false
+        thresholdField.drawsBackground = false
+        thresholdField.focusRingType = .none
         thresholdField.alignment = .center
         thresholdField.widthAnchor.constraint(equalToConstant: 52).isActive = true
-        let thrCtl = NSStackView(views: [thresholdField, NSTextField(labelWithString: "%")])
+        let thrPct = NSTextField(labelWithString: "%")
+        thrPct.font = NSFont.systemFont(ofSize: 12.5)
+        let thrCtl = NSStackView(views: [thresholdField, thrPct])
         thrCtl.orientation = .horizontal; thrCtl.spacing = 4; thrCtl.alignment = .centerY
-        let thrRow = row(label: L("低额提醒"), control: thrCtl)
+        let thrRow = row(label: L("低额提醒"), detail: L("剩余额度低于此值时提醒"), control: thrCtl)
 
         autostartSwitch.state = SMAppService.mainApp.status == .enabled ? .on : .off
         autostartSwitch.target = self
         autostartSwitch.action = #selector(autostartChanged)
-        let asRow = row(label: L("开机自启"), control: autostartSwitch)
+        let asRow = row(label: L("开机自启"), detail: L("登录 Mac 后自动启动额度环"), control: autostartSwitch)
 
         compactSwitch.state = UserDefaults.standard.bool(forKey: "qm_compact") ? .on : .off
         compactSwitch.target = self
         compactSwitch.action = #selector(compactChanged)
-        let cpRow = row(label: L("极简模式"), control: compactSwitch)
+        let cpRow = row(label: L("极简模式"), detail: L("菜单栏不显示重置倒计时"), control: compactSwitch)
 
         barPrioritySwitch.state = UserDefaults.standard.bool(forKey: "qm_bar_self_priority") ? .on : .off
         barPrioritySwitch.target = self
         barPrioritySwitch.action = #selector(barPriorityChanged)
-        let bpRow = row(label: L("优先保留额度环"), control: barPrioritySwitch)
+        let bpRow = row(label: L("优先保留额度环"), detail: L("菜单栏空间不足时优先保留额度环"), control: barPrioritySwitch)
+
+        // dev89: per-ring menu-bar icon switches (default on).
+        // Hiding is the user's explicit choice and is respected
+        // by the visibility re-assert; the last visible ring
+        // cannot be hidden, so a panel entry always remains.
+        showClaudeIconSwitch.state = (UserDefaults.standard.object(forKey: "qm_show_claude_icon") as? Bool ?? true) ? .on : .off
+        showClaudeIconSwitch.target = self
+        showClaudeIconSwitch.action = #selector(iconVisibilityChanged(_:))
+        let sciRow = row(label: L("显示 Muse 图标"), detail: L("在菜单栏中显示 Muse 额度环"), control: showClaudeIconSwitch)
+        showCodexIconSwitch.state = (UserDefaults.standard.object(forKey: "qm_show_codex_icon") as? Bool ?? true) ? .on : .off
+        showCodexIconSwitch.target = self
+        showCodexIconSwitch.action = #selector(iconVisibilityChanged(_:))
+        let sxiRow = row(label: L("显示 Codex 图标"), detail: L("在菜单栏中显示 Codex 额度环"), control: showCodexIconSwitch)
 
         extBrightSwitch.state = UserDefaults.standard.bool(forKey: "qm_ext_bright_follow") ? .on : .off
         extBrightSwitch.target = self
         extBrightSwitch.action = #selector(extBrightChanged)
-        let ebRow = row(label: L("外接屏亮度跟随内建屏"), control: extBrightSwitch)
-        let ebHint = NSTextField(wrappingLabelWithString: L("以当前两屏亮度为锚点跟随（之后拖动外接屏亮度即可重新定锚）；短暂的亮度变化会被忽略；合盖时自动停用。"))
-        ebHint.font = NSFont.systemFont(ofSize: 11.5)
-        ebHint.textColor = .secondaryLabelColor
+        let ebRow = row(label: L("外接屏亮度跟随内建屏"),
+                        detail: L("以当前两屏亮度为锚点跟随（之后拖动外接屏亮度即可重新定锚）；短暂的亮度变化会被忽略；合盖时自动停用。"),
+                        control: extBrightSwitch)
 
-        let updBtn = NSButton(title: L("检查更新…"), target: self, action: #selector(checkUpdates))
-        updBtn.bezelStyle = .rounded
-        let updRow = row(label: L("更新"), control: updBtn)
+        // dev95: keep web windows (and running replies) alive
+        // after close, LRU-capped at 5 accounts (dev108).
+        // dev109: default off — close releases the window.
+        webKeepAliveSwitch.state = (UserDefaults.standard.object(forKey: "qm_web_keepalive") as? Bool ?? false) ? .on : .off
+        webKeepAliveSwitch.target = self
+        webKeepAliveSwitch.action = #selector(webKeepAliveChanged)
+        let wkRow = row(label: L("关闭网页窗后保持对话"), detail: L("关窗即释放不占用，重开重新加载；打开后关窗只隐藏、对话在后台继续、再开秒回原页面（最多保留最近 5 个账号）"), control: webKeepAliveSwitch)
 
-        let rows = [langRow, thrRow, asRow, cpRow, bpRow, ebRow, ebHint, updRow]
-        let inner = NSStackView(views: [langRow, hairline(), thrRow, hairline(), asRow, hairline(), cpRow, hairline(), bpRow, hairline(), ebRow, ebHint, hairline(), updRow])
+        let updBtn = QMPanelButton(title: L("检查更新…"), target: self, action: #selector(checkUpdates))
+        updBtn.isBordered = false
+        updBtn.font = NSFont.systemFont(ofSize: 12.5)
+        let updRow = row(label: L("更新"), detail: L("查看 GitHub 上的最新版本"), control: updBtn)
+
+        let rows = [langRow, thrRow, asRow, cpRow, bpRow, sciRow, sxiRow, ebRow, wkRow, updRow]
+        let inner = NSStackView(views: [langRow, hairline(), thrRow, hairline(), asRow, hairline(), cpRow, hairline(), bpRow, hairline(), sciRow, hairline(), sxiRow, hairline(), ebRow, hairline(), wkRow, hairline(), updRow])
         inner.orientation = .vertical
         inner.alignment = .leading
-        inner.spacing = 10
+        inner.spacing = 8
         inner.translatesAutoresizingMaskIntoConstraints = false
         for v in rows { v.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true }
         for v in inner.arrangedSubviews where v is NSBox {
@@ -1479,12 +4376,202 @@ final class CookieWindowController: NSWindowController {
         card.wantsLayer = true
         card.addSubview(inner)
         NSLayoutConstraint.activate([
-            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
-            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
         ])
         return card
+    }
+
+    /// dev87: card assembly shared by the migrated-settings
+    /// cards (same shape as generalCard: rows + hairlines in a
+    /// ThemedCard).
+    private func settingsCard(rows: [NSStackView]) -> NSView {
+        settingsCardWithSeparators(rows: rows).card
+    }
+
+    private func settingsCardWithSeparators(rows: [NSStackView]) -> (card: NSView, separators: [NSBox]) {
+        var views: [NSView] = []
+        var separators: [NSBox] = []
+        for (i, r) in rows.enumerated() {
+            if i > 0 { let h = hairline(); separators.append(h); views.append(h) }
+            views.append(r)
+        }
+        let inner = NSStackView(views: views)
+        inner.orientation = .vertical
+        inner.alignment = .leading
+        inner.spacing = 8
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        for v in views { v.widthAnchor.constraint(equalTo: inner.widthAnchor).isActive = true }
+        let card = ThemedCard()
+        card.wantsLayer = true
+        card.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+        ])
+        return (card, separators)
+    }
+
+    private func claudeSettingsCard() -> NSView {
+        claudeAutoSwitch.state = UserDefaults.standard.bool(forKey: "qm_claude_autoswitch") ? .on : .off
+        claudeAutoSwitch.target = self
+        claudeAutoSwitch.action = #selector(claudeAutoSwitchChanged)
+        return settingsCard(rows: [
+            row(label: L("主账号剩余低于 15% 时自动切换"),
+                detail: L("主账号快用完时自动改用剩余更多的账号"),
+                control: claudeAutoSwitch),
+        ])
+    }
+
+    @objc private func claudeAutoSwitchChanged() {
+        let on = claudeAutoSwitch.state == .on
+        UserDefaults.standard.set(on, forKey: "qm_claude_autoswitch")
+        logLine("Muse autoswitch: \(on)")
+        onPrefsChanged?()
+    }
+
+    private func pingSettingsCard() -> NSView {
+        pingAutoSwitch.state = UserDefaults.standard.bool(forKey: "qm_ping_auto") ? .on : .off
+        pingAutoSwitch.target = self
+        pingAutoSwitch.action = #selector(pingAutoChanged)
+        pingAutoWeeklySwitch.state = UserDefaults.standard.bool(forKey: "qm_ping_auto_weekly") ? .on : .off
+        pingAutoWeeklySwitch.target = self
+        pingAutoWeeklySwitch.action = #selector(pingAutoWeeklyChanged)
+        pingModeSeg.selectedSegment = UserDefaults.standard.bool(forKey: "qm_ping_planned") ? 1 : 0
+        pingModeSeg.font = NSFont.systemFont(ofSize: 12.5)
+        pingModeSeg.target = self
+        pingModeSeg.action = #selector(pingModeChanged)
+        pingModeSeg.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+        pingPlanHourPop.font = NSFont.systemFont(ofSize: 12.5)
+        pingPlanHourPop.isBordered = false
+        pingPlanHourPop.removeAllItems()
+        for h in 0...23 {
+            let item = NSMenuItem(title: "\(h):00", action: nil, keyEquivalent: "")
+            item.tag = h
+            pingPlanHourPop.menu?.addItem(item)
+        }
+        pingPlanHourPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_ping_plan_start") as? Int ?? 9)
+        pingPlanHourPop.target = self
+        pingPlanHourPop.action = #selector(pingPlanChanged)
+        pingPlanHourPop.widthAnchor.constraint(greaterThanOrEqualToConstant: 110).isActive = true
+        pingPlanWinPop.font = NSFont.systemFont(ofSize: 12.5)
+        pingPlanWinPop.isBordered = false
+        pingPlanWinPop.removeAllItems()
+        for n in 1...4 {
+            let item = NSMenuItem(title: "\(n)", action: nil, keyEquivalent: "")
+            item.tag = n
+            pingPlanWinPop.menu?.addItem(item)
+        }
+        pingPlanWinPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_ping_plan_windows") as? Int ?? 2)
+        pingPlanWinPop.target = self
+        pingPlanWinPop.action = #selector(pingPlanChanged)
+        pingPlanWinPop.widthAnchor.constraint(greaterThanOrEqualToConstant: 80).isActive = true
+        pingPlanTotalLabel.font = NSFont.systemFont(ofSize: 12)
+        pingPlanTotalLabel.textColor = QMPanelStyle.secondaryText
+        let winCtl = NSStackView(views: [pingPlanTotalLabel, pingPlanWinPop])
+        winCtl.orientation = .horizontal; winCtl.spacing = 8; winCtl.alignment = .centerY
+        let startRow = row(label: L("开始"), control: pingPlanHourPop)
+        let winRow = row(label: L("窗口"), control: winCtl)
+        pingPlanStartRow = startRow
+        pingPlanWinRow = winRow
+        let built = settingsCardWithSeparators(rows: [
+            row(label: L("自动发送"),
+                detail: L("5 小时窗口重置后自动向目标对话发送你好"),
+                control: pingAutoSwitch),
+            row(label: L("周也自动"),
+                detail: L("周窗口重置后也自动发送"),
+                control: pingAutoWeeklySwitch),
+            row(label: L("模式"),
+                detail: L("计划模式按开始时间与窗口数排定发送时段"),
+                control: pingModeSeg),
+            startRow,
+            winRow,
+        ])
+        // Separators sit before rows 2...5; the last two belong
+        // to the plan rows and hide with them.
+        if built.separators.count >= 2 {
+            pingPlanStartSep = built.separators[built.separators.count - 2]
+            pingPlanWinSep = built.separators[built.separators.count - 1]
+        }
+        applyPingPlanVisibility()
+        return built.card
+    }
+
+    private func applyPingPlanVisibility() {
+        let planned = UserDefaults.standard.bool(forKey: "qm_ping_planned")
+        pingPlanStartRow?.isHidden = !planned
+        pingPlanWinRow?.isHidden = !planned
+        pingPlanStartSep?.isHidden = !planned
+        pingPlanWinSep?.isHidden = !planned
+        let n = UserDefaults.standard.object(forKey: "qm_ping_plan_windows") as? Int ?? 2
+        pingPlanTotalLabel.stringValue = L("共 %d 小时", n * 5)
+    }
+
+    @objc private func pingAutoChanged() {
+        let on = pingAutoSwitch.state == .on
+        UserDefaults.standard.set(on, forKey: "qm_ping_auto")
+        logLine("ping auto: \(on)")
+    }
+
+    @objc private func pingAutoWeeklyChanged() {
+        let on = pingAutoWeeklySwitch.state == .on
+        UserDefaults.standard.set(on, forKey: "qm_ping_auto_weekly")
+        logLine("ping auto weekly: \(on)")
+    }
+
+    @objc private func pingModeChanged() {
+        let planned = pingModeSeg.selectedSegment == 1
+        UserDefaults.standard.set(planned, forKey: "qm_ping_planned")
+        logLine("ping mode: \(planned ? "planned" : "instant")")
+        applyPingPlanVisibility()
+        window?.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    @objc private func pingPlanChanged() {
+        UserDefaults.standard.set(pingPlanHourPop.selectedTag(), forKey: "qm_ping_plan_start")
+        UserDefaults.standard.set(pingPlanWinPop.selectedTag(), forKey: "qm_ping_plan_windows")
+        logLine("ping plan: start=\(pingPlanHourPop.selectedTag()):00 windows=\(pingPlanWinPop.selectedTag())")
+        applyPingPlanVisibility()
+    }
+
+    private func digestSettingsCard() -> NSView {
+        digestOnSwitch.state = UserDefaults.standard.bool(forKey: "qm_digest_on") ? .on : .off
+        digestOnSwitch.target = self
+        digestOnSwitch.action = #selector(digestOnChanged)
+        digestHourPop.font = NSFont.systemFont(ofSize: 12.5)
+        digestHourPop.isBordered = false
+        digestHourPop.removeAllItems()
+        for (t, h) in [("8:00", 8), ("9:00", 9), ("20:00", 20), ("21:00", 21), ("22:00", 22), ("23:00", 23)] {
+            let item = NSMenuItem(title: t, action: nil, keyEquivalent: "")
+            item.tag = h
+            digestHourPop.menu?.addItem(item)
+        }
+        digestHourPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_digest_hour") as? Int ?? 22)
+        digestHourPop.target = self
+        digestHourPop.action = #selector(digestHourChanged)
+        digestHourPop.widthAnchor.constraint(greaterThanOrEqualToConstant: 110).isActive = true
+        return settingsCard(rows: [
+            row(label: L("每日小结"),
+                detail: L("每天汇总 Muse 与 Codex 用量并推送通知"),
+                control: digestOnSwitch),
+            row(label: L("发送时间"), control: digestHourPop),
+        ])
+    }
+
+    @objc private func digestOnChanged() {
+        let on = digestOnSwitch.state == .on
+        UserDefaults.standard.set(on, forKey: "qm_digest_on")
+        logLine("digest on: \(on)")
+    }
+
+    @objc private func digestHourChanged() {
+        let h = digestHourPop.selectedTag()
+        UserDefaults.standard.set(h, forKey: "qm_digest_hour")
+        logLine("digest hour: \(h)")
     }
 
     @objc private func autostartChanged() {
@@ -1503,6 +4590,25 @@ final class CookieWindowController: NSWindowController {
         onPrefsChanged?()
     }
 
+    @objc private func iconVisibilityChanged(_ sender: QMPanelSwitch) {
+        let claudeOn = showClaudeIconSwitch.state == .on
+        let codexOn = showCodexIconSwitch.state == .on
+        if !claudeOn && !codexOn {
+            sender.state = .on
+            logLine("icon visibility: refused to hide the last ring")
+            let alert = NSAlert()
+            alert.messageText = L("至少保留一个图标")
+            alert.informativeText = L("两个额度环不能同时隐藏，否则没有入口打开面板。")
+            alert.addButton(withTitle: L("好"))
+            if let w = window { alert.beginSheetModal(for: w) } else { alert.runModal() }
+            return
+        }
+        UserDefaults.standard.set(claudeOn, forKey: "qm_show_claude_icon")
+        UserDefaults.standard.set(codexOn, forKey: "qm_show_codex_icon")
+        logLine("icon visibility: claude=\(claudeOn) codex=\(codexOn)")
+        onIconVisibilityChanged?()
+    }
+
     @objc private func barPriorityChanged() {
         UserDefaults.standard.set(barPrioritySwitch.state == .on, forKey: "qm_bar_self_priority")
         onPrefsChanged?()
@@ -1515,6 +4621,13 @@ final class CookieWindowController: NSWindowController {
         onPrefsChanged?()
     }
 
+    @objc private func webKeepAliveChanged() {
+        let on = webKeepAliveSwitch.state == .on
+        UserDefaults.standard.set(on, forKey: "qm_web_keepalive")
+        logLine("web keep-alive -> \(on)")
+        onWebKeepAliveChanged?(on)
+    }
+
     @objc private func checkUpdates() {
         NSWorkspace.shared.open(URL(string: "https://github.com/cxiang519-gif/QuotaMeter/releases")!)
     }
@@ -1525,22 +4638,39 @@ final class CookieWindowController: NSWindowController {
         if codes.indices.contains(i) { onLanguage?(codes[i]) }
     }
 
-    /// Reflect one slot's source choice onto its controls: in
-    /// automatic mode the profile picker and refresh button wake up
-    /// and the paste well locks (its content would be overwritten
-    /// by imports anyway).
+    /// Reflect one slot's source choice onto its controls.
+    /// dev83: controls that belong to another source are hidden
+    /// outright instead of sitting disabled — the empty paste
+    /// well under web-window accounts and the truncated Chrome
+    /// profile picker were what made this page look broken.
+    /// The card stack reflows, so cards shrink to what the
+    /// chosen source actually needs.
     private func applyCookieMode(_ ctl: AccountControls) {
         // 0 manual paste, 1 automatic from Chrome, 2 web window.
         let mode = ctl.modePop.indexOfSelectedItem
+        ctl.profPop.isHidden = mode != 1 || chromeProfiles.isEmpty
         ctl.profPop.isEnabled = mode == 1 && !chromeProfiles.isEmpty
+        ctl.refreshBtn.isHidden = mode == 0
         ctl.refreshBtn.isEnabled = mode != 0
         ctl.refreshBtn.title = mode == 2 ? L("打开网页窗") : L("立即刷新")
         ctl.tv.isEditable = mode == 0
+        let showWell = mode == 0
+        ctl.cookieSep?.isHidden = !showWell
+        ctl.cookieRow?.isHidden = !showWell
+        ctl.cookieWell?.isHidden = !showWell
         if mode == 2 {
-            ctl.status.stringValue = L("在网页窗里登录后，取数自动同步该会话")
+            setStatus(ctl, L("在网页窗里登录后，取数自动同步该会话"))
         } else if ctl.status.stringValue == L("在网页窗里登录后，取数自动同步该会话") {
-            ctl.status.stringValue = ""
+            setStatus(ctl, "")
         }
+        window?.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    /// Status text with its row collapsing when empty, so a
+    /// blank status line does not leave a gap in the card.
+    private func setStatus(_ ctl: AccountControls, _ s: String) {
+        ctl.status.stringValue = s
+        ctl.status.isHidden = s.isEmpty
     }
 
     @objc private func cookieModeChanged(_ sender: NSPopUpButton) {
@@ -1557,13 +4687,13 @@ final class CookieWindowController: NSWindowController {
         }
         let idx = ctl.profPop.indexOfSelectedItem
         guard chromeProfiles.indices.contains(idx) else {
-            ctl.status.stringValue = L("未找到 Chrome 配置")
+            setStatus(ctl, L("未找到 Chrome 配置"))
             return
         }
         sender.isEnabled = false
-        ctl.status.stringValue = L("正在从 Chrome 读取…")
+        setStatus(ctl, L("正在从 Chrome 读取…"))
         onChromeRefresh?(ctl.index, chromeProfiles[idx].dir) { msg in
-            ctl.status.stringValue = msg
+            self.setStatus(ctl, msg)
             sender.isEnabled = true
         }
     }
@@ -1592,6 +4722,7 @@ final class CookieWindowController: NSWindowController {
             UserDefaults.standard.set(ctl.seg.selectedSegment == 1 ? "web" : "app", forKey: "qm_claude_surface_" + ctl.id)
             let mode = ["manual", "auto", "web"][min(max(ctl.modePop.indexOfSelectedItem, 0), 2)]
             UserDefaults.standard.set(mode, forKey: "qm_cookie_mode_" + ctl.id)
+            UserDefaults.standard.set(["free", "power", "maximum"][min(max(ctl.planPop.indexOfSelectedItem, 0), 2)], forKey: "qm_claude_plan_" + ctl.id)
             if chromeProfiles.indices.contains(ctl.profPop.indexOfSelectedItem) {
                 UserDefaults.standard.set(chromeProfiles[ctl.profPop.indexOfSelectedItem].dir, forKey: "qm_chrome_profile_" + ctl.id)
             }
@@ -1616,19 +4747,35 @@ final class CookieWindowController: NSWindowController {
 /// onto the clipboard for the editor.
 final class MuseWebView: WKWebView {
     var onAddCurrentPage: ((URL, String) -> Void)?
+    /// dev105: right-click recovery for a page wedged on its
+    /// error boundary; the controller clears this account's
+    /// cache/site storage (cookies kept) and reloads the root.
+    var onRecoverPage: (() -> Void)?
+
+    /// dev96: even if activation lands late, the click that
+    /// brings the window forward should reach the page instead
+    /// of being spent on window activation alone.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
-        guard let url = self.url, url.path.count > 1,
+        guard let url = self.url,
               url.host == "muse.ai" || url.host?.hasSuffix(".muse.ai") == true else { return }
         menu.addItem(.separator())
-        let add = NSMenuItem(title: L("把当前对话加入快捷对话"), action: #selector(addCurrentPage), keyEquivalent: "")
-        add.target = self
-        menu.addItem(add)
-        let copy = NSMenuItem(title: L("复制本页链接"), action: #selector(copyPageLink), keyEquivalent: "")
-        copy.target = self
-        menu.addItem(copy)
+        if url.path.count > 1 {
+            let add = NSMenuItem(title: L("把当前对话加入快捷对话"), action: #selector(addCurrentPage), keyEquivalent: "")
+            add.target = self
+            menu.addItem(add)
+            let copy = NSMenuItem(title: L("复制本页链接"), action: #selector(copyPageLink), keyEquivalent: "")
+            copy.target = self
+            menu.addItem(copy)
+        }
+        let recover = NSMenuItem(title: L("清除该账号网页缓存并重开"), action: #selector(recoverPage), keyEquivalent: "")
+        recover.target = self
+        menu.addItem(recover)
     }
+
+    @objc private func recoverPage() { onRecoverPage?() }
 
     @objc private func addCurrentPage() {
         guard let url = self.url else { return }
@@ -1646,7 +4793,7 @@ final class MuseWebView: WKWebView {
 /// same ones pasted for monitoring) are injected into a per-account
 /// persistent web store, so the page always lands on exactly the chosen
 /// account — no browser profile has to be logged in correctly first.
-final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
+final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate, NSWindowDelegate {
     private let webView: MuseWebView
     let cookieStamp: String
     let slot: Int
@@ -1660,12 +4807,82 @@ final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavig
     /// rebuilds the window from the account's stored cookie and
     /// pays the full page boot again — that is the trade.
     var onClosed: ((ClaudeWebWindowController) -> Void)?
+    /// dev95 keep-alive: when true (and not force-released), the
+    /// close button only hides the window — the web view, its
+    /// WebContent process and the live conversation stay resident
+    /// so a running reply keeps going and reopening is instant.
+    /// Set by the app delegate from the qm_web_keepalive pref.
+    var shouldKeepAlive: () -> Bool = { false }
+    /// dev95: set before a programmatic close that must really
+    /// release (LRU eviction, cookie rebuild, account delete,
+    /// keep-alive switched off) so windowShouldClose lets it go.
+    var forceRelease = false
+    /// dev95: notified when the window was hidden instead of
+    /// closed, so the delegate can stamp LRU recency.
+    var onHidden: ((ClaudeWebWindowController) -> Void)?
+    /// dev96: notified on every visibility change (hide, close,
+    /// miniaturize, deminiaturize, auth popup close) so the
+    /// delegate can hold the app in .regular activation policy
+    /// exactly while a web window is on screen.
+    var onVisibilityChanged: (() -> Void)?
+    /// dev99: fired when the session in this window's store may
+    /// have changed — the main view finished loading muse.ai
+    /// (the login landing page) or an auth popup closed. The
+    /// delegate harvests; a changed cookie auto-refreshes the
+    /// account so re-login needs no manual refresh click
+    /// (user report 2026-12-16).
+    var onSessionMayHaveChanged: ((ClaudeWebWindowController) -> Void)?
+    /// dev96: when focus was last explicitly requested (show /
+    /// jump). Load-finish may only re-hand focus inside this
+    /// window of intent; a background window finishing a load
+    /// later must not steal focus from the front window.
+    private var lastFocusRequestAt = Date.distantPast
     private var closeObserver: NSObjectProtocol?
     /// False until the initial post-cookie load has been issued; a
     /// jump requested before that is queued and becomes the initial
     /// load instead of the home page.
     private var initialLoadDone = false
     private var queuedJump: URL?
+    /// dev103: when this window last went off screen (hidden on
+    /// close or miniaturized). A resident page whose socket died
+    /// during a network outage spins forever on re-show; the
+    /// delegate compares this against the last outage time.
+    private var hiddenSince: Date?
+    /// dev103 load watchdog generation; bumped per navigation.
+    /// dev104: no one-shot cap — the watchdog retries every 25s
+    /// until the navigation finishes; the generation guard is
+    /// what stops a stale chain from firing on a newer load.
+    private var loadWatchGen = 0
+    /// dev105 error-page recovery: generation guards stale DOM
+    /// probes across navigations; attempts caps automatic
+    /// clear-and-reload cycles so a server-side outage cannot
+    /// turn into a reload loop. Reset on a healthy composer
+    /// sighting or a manual recovery request.
+    private var errorCheckGen = 0
+    private var errorRecoveries = 0
+    /// dev106 plain-text "timed out" page (2026-12-22 01:49
+    /// slot 5: 8s load, then a bare timed-out document). This
+    /// is the authenticated backend timing out, not a wedged
+    /// local bundle: the same minutes show quota fetches
+    /// outside the web view failing HTTP 503 / HTTP 0 across
+    /// accounts while unauthenticated muse.ai loads in
+    /// ~0.44s from this Mac. So recovery must NOT clear cache
+    /// or storage (that only forces a heavier cold load into
+    /// a struggling backend); it just reloads the root page
+    /// with growing backoff, cookies/login untouched.
+    private var timeoutRecoveries = 0
+    private var timeoutRetryGen = 0
+    /// dev96 nav bar: a bare web view left same-window link
+    /// navigation with no way back (user report 2026-12-15).
+    private var backButton: NSButton!
+    private var forwardButton: NSButton!
+    private var reloadButton: NSButton!
+    private var hostLabel: NSTextField!
+    /// dev97: floating nav capsule (replaces the dev96 full-width
+    /// bar); hidden on the muse.ai main site, shown on link pages.
+    private var navCapsule: NSVisualEffectView!
+    private var navObservations: [NSKeyValueObservation] = []
+    private var keyMonitor: Any?
 
     init(cookies: [HTTPCookie], stamp: String, slot: Int, storeID: String) {
         cookieStamp = stamp
@@ -1684,13 +4901,102 @@ final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavig
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 760),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
-        window.contentView = webView
+        // dev97 nav capsule: no bar on the chat page; a small
+        // glass capsule floats top-left only while the window is
+        // off the muse.ai main site (link page), so following a
+        // link is never a one-way trip but the chat page stays
+        // clean. Design approved by the user 2026-12-15.
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1080, height: 760))
+        let capsule = NSVisualEffectView(frame: NSRect(x: 14, y: 714, width: 190, height: 32))
+        capsule.material = .hudWindow
+        capsule.blendingMode = .withinWindow
+        capsule.state = .active
+        capsule.wantsLayer = true
+        capsule.layer?.cornerRadius = 16
+        capsule.layer?.masksToBounds = true
+        capsule.layer?.borderWidth = 0.5
+        capsule.layer?.borderColor = NSColor.separatorColor.cgColor
+        capsule.autoresizingMask = [.maxXMargin, .minYMargin]
+        capsule.isHidden = true
+        navCapsule = capsule
+        func navButton(_ symbol: String, _ tip: String, _ action: Selector, x: CGFloat) -> NSButton {
+            let b = NSButton(frame: NSRect(x: x, y: 4, width: 26, height: 24))
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)?
+                .withSymbolConfiguration(cfg)
+            b.isBordered = false
+            b.toolTip = tip
+            b.action = action
+            capsule.addSubview(b)
+            return b
+        }
+        // Actions are wired after super.init (target=self is only
+        // valid once the controller exists); placeholders here.
+        backButton = navButton("chevron.left", L("后退"), #selector(navBack), x: 8)
+        forwardButton = navButton("chevron.right", L("前进"), #selector(navForward), x: 34)
+        reloadButton = navButton("arrow.clockwise", L("刷新"), #selector(navReload), x: 60)
+        let divider = NSView(frame: NSRect(x: 90, y: 8, width: 1, height: 16))
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        capsule.addSubview(divider)
+        hostLabel = NSTextField(labelWithString: "muse.ai")
+        hostLabel.frame = NSRect(x: 98, y: 7, width: 82, height: 18)
+        hostLabel.font = .systemFont(ofSize: 12)
+        hostLabel.textColor = .secondaryLabelColor
+        hostLabel.lineBreakMode = .byTruncatingTail
+        capsule.addSubview(hostLabel)
+        webView.frame = NSRect(x: 0, y: 0, width: 1080, height: 760)
+        webView.autoresizingMask = [.width, .height]
+        container.addSubview(webView)
+        container.addSubview(capsule)
+        window.contentView = container
+        window.isReleasedWhenClosed = false
         super.init(window: window)
+        backButton.target = self
+        forwardButton.target = self
+        reloadButton.target = self
+        updateNavBar()
+        // SPA navigations change url/canGoBack without a load
+        // finish, so observe instead of relying on delegate calls.
+        navObservations = [
+            webView.observe(\.url) { [weak self] _, _ in self?.updateNavBar() },
+            webView.observe(\.canGoBack) { [weak self] _, _ in self?.updateNavBar() },
+            webView.observe(\.canGoForward) { [weak self] _, _ in self?.updateNavBar() },
+        ]
+        // Cmd+[ / Cmd+] / Cmd+R while this window is key, plus
+        // Cmd+Shift+R hard reload (dev104). The app has no main
+        // menu to hang these on, and the page would otherwise
+        // swallow them — dev103 only accepted plain Cmd, so the
+        // usual hard-reload chord never reached us and a page
+        // stuck on its error boundary (server 503s, 2026-12-21)
+        // had no cache-bypassing way out.
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self, event.window === self.window,
+                  let chars = event.charactersIgnoringModifiers else { return event }
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods == [.command, .shift], chars.lowercased() == "r" {
+                self.navHardReload(); return nil
+            }
+            if mods == [.command, .option], chars.lowercased() == "r" {
+                self.recoverErrorPage(manual: true); return nil
+            }
+            guard mods == .command else { return event }
+            switch chars {
+            case "[": self.navBack(); return nil
+            case "]": self.navForward(); return nil
+            case "r": self.navReload(); return nil
+            default: return event
+            }
+        }
+        window.delegate = self
         webView.uiDelegate = self
         webView.navigationDelegate = self
         webView.onAddCurrentPage = { [weak self] url, title in
             guard let self = self else { return }
             self.onAddToShortcuts?(self.slot, title, url)
+        }
+        webView.onRecoverPage = { [weak self] in
+            self?.recoverErrorPage(manual: true)
         }
         window.center()
         closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
@@ -1699,19 +5005,24 @@ final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavig
             self.onClosed?(self)
         }
         let store = config.websiteDataStore.httpCookieStore
-        let parsedNames = cookies.map { $0.name }
         let group = DispatchGroup()
         for c in cookies { group.enter(); store.setCookie(c) { group.leave() } }
         group.notify(queue: .main) { [weak self] in
             guard let self = self else { return }
-            // dev50 probe (names only, never values): what the seed
-            // parsed vs what the window store actually kept — a name
-            // lost between the two lists, or a duplicate collapsing,
-            // explains a window that opens signed out while the API
-            // fetch with the same header works.
+            // dev50 probe, widened in dev92 to attributes: what the
+            // seed parsed vs what the window store actually kept.
+            // The seed rebuilds cookies from the mirror header with
+            // domain .muse.ai, path /, no expiry and no Secure
+            // flag, so a __Host- cookie (Secure + host-only by
+            // definition) cannot survive seeding — missing=[...]
+            // names whatever the store refused. Web-mode windows
+            // are never seeded (parsed=[]); this only bites
+            // manual/auto accounts. Names/attributes only.
             store.getAllCookies { stored in
-                let storeNames = stored.filter { $0.domain.hasSuffix("muse.ai") }.map { $0.name }
-                logLine("Muse webview slot \(self.slot + 1) seed probe: parsed=[\(parsedNames.joined(separator: ","))] store=[\(storeNames.joined(separator: ","))]")
+                let mine = stored.filter { $0.domain.hasSuffix("muse.ai") }
+                let missing = Array(Set(cookies.map { $0.name })
+                    .subtracting(mine.map { $0.name })).sorted()
+                logLine("Muse webview slot \(self.slot + 1) seed probe: parsed=[\(cookies.map(cookieDescriptor).joined(separator: "; "))] store=[\(mine.map(cookieDescriptor).sorted().joined(separator: "; "))] missing=[\(missing.joined(separator: ","))]")
                 self.initialLoadDone = true
                 let target = self.queuedJump ?? URL(string: "https://muse.ai/")!
                 self.queuedJump = nil
@@ -1722,7 +5033,111 @@ final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavig
 
     deinit {
         if let o = closeObserver { NotificationCenter.default.removeObserver(o) }
+        if let m = keyMonitor { NSEvent.removeMonitor(m) }
+        navObservations.forEach { $0.invalidate() }
     }
+
+    /// dev95 focus fix, dev96 root-cause fix. Probe verdict
+    /// (2026-12-15): the page loads in ~1s, but as an accessory
+    /// (menu-bar) app the deprecated force-activate is refused
+    /// by cooperative activation — key=false, appActive=false,
+    /// and the first click is eaten by activation while the
+    /// window still drags. A regular app's activation is
+    /// honoured, so: switch to .regular while any web window
+    /// is visible (Dock icon shows for that span; the delegate
+    /// drops back to .accessory when the last one hides or
+    /// closes), activate cooperatively, make key, hand first
+    /// responder to the web view, re-assert once next runloop.
+    /// Activation start/result and policy are logged as probe.
+    func focusWebView(reason: String) {
+        lastFocusRequestAt = Date()
+        // dev98 blank fallback: initial load already ran but the
+        // web view holds no page and is not loading (e.g. it was
+        // released mid-open by the old LRU self-eviction) — load
+        // the root page so the window heals instead of sitting
+        // white. Skipped while the seed/initial load is pending.
+        if initialLoadDone, webView.url == nil, !webView.isLoading {
+            logLine("Muse webview slot \(slot + 1) blank fallback load root (\(reason))")
+            webView.load(URLRequest(url: URL(string: "https://muse.ai/")!))
+        }
+        let t0 = Date()
+        // dev101: dev96 regular-mode switching reverted per user
+        // order 2026-12-17 — back to menu-bar accessory mode;
+        // focus back to dev95 forceful activate, probes kept.
+        NSApp.activate(ignoringOtherApps: true)
+        showWindow(nil)
+        guard let win = window else { return }
+        win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(webView)
+        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        logLine("Muse webview slot \(slot + 1) focus \(reason) activateMs=\(ms) key=\(win.isKeyWindow) appActive=\(NSApp.isActive) policy=\(NSApp.activationPolicy() == .regular ? "regular" : "accessory") firstResponderWeb=\(win.firstResponder === webView)")
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let win = self.window,
+                  win.isVisible, !win.isMiniaturized else { return }
+            if !win.isKeyWindow || win.firstResponder !== self.webView {
+                NSApp.activate(ignoringOtherApps: true)
+                win.makeKeyAndOrderFront(nil)
+                win.makeFirstResponder(self.webView)
+                logLine("Muse webview slot \(self.slot + 1) focus reassert key=\(win.isKeyWindow) appActive=\(NSApp.isActive) policy=\(NSApp.activationPolicy() == .regular ? "regular" : "accessory") firstResponderWeb=\(win.firstResponder === self.webView)")
+            }
+        }
+    }
+
+    /// dev96: true while this account has anything on screen
+    /// (main window or an auth popup), for the delegate's
+    /// activation-policy accounting.
+    var hasVisibleWindow: Bool {
+        if let win = window, win.isVisible, !win.isMiniaturized { return true }
+        return authPopups.contains { $0.window.isVisible && !$0.window.isMiniaturized }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        hiddenSince = Date()
+        logLine("Muse webview slot \(slot + 1) miniaturized policy=\(NSApp.activationPolicy() == .regular ? "regular" : "accessory")")
+        onVisibilityChanged?()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        // Coming back from the Dock is a focus intent.
+        focusWebView(reason: "deminiaturize")
+        onVisibilityChanged?()
+        onShown?(self)
+    }
+
+    /// dev103: fired when the window comes back on screen
+    /// (deminiaturize; plain show is handled by the delegate
+    /// directly) so the delegate can run the outage check.
+    var onShown: ((ClaudeWebWindowController) -> Void)?
+
+    /// dev103: if an outage happened while this window was off
+    /// screen, the resident page is likely spinning on a dead
+    /// socket — reload once. Clears hiddenSince either way.
+    func reloadIfOutageWhileHidden(outageAt: Date?, reason: String) {
+        defer { hiddenSince = nil }
+        guard let outageAt, let hiddenSince, outageAt > hiddenSince,
+              initialLoadDone, !webView.isLoading,
+              webView.url?.host == "muse.ai" else { return }
+        logLine("Muse webview slot \(slot + 1) reload after outage (\(reason))")
+        webView.reload()
+    }
+
+    /// dev95: close = hide while keep-alive is on. The page, its
+    /// socket and any running reply stay alive in the background;
+    /// reopening shows the same page instantly. Force-release and
+    /// pref-off fall through to the old close-and-release path.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if shouldKeepAlive() && !forceRelease {
+            hiddenSince = Date()
+            sender.orderOut(nil)
+            logLine("Muse webview slot \(slot + 1) hidden on close (keep-alive)")
+            onHidden?(self)
+            onVisibilityChanged?()
+            return false
+        }
+        return true
+    }
+
+    var isKeptHidden: Bool { window?.isVisible == false }
 
     /// Jump straight to one conversation in this account's session.
     /// A first load can bounce through the sign-in flow and lose the
@@ -1742,14 +5157,256 @@ final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavig
         }
     }
 
+    @objc private func navBack() { if webView.canGoBack { webView.goBack() } }
+    @objc private func navForward() { if webView.canGoForward { webView.goForward() } }
+    @objc private func navReload() { webView.reload() }
+
+    /// dev104: Cmd+Shift+R — reload bypassing the cache, for a
+    /// page wedged on its error boundary where a plain reload
+    /// keeps serving the same broken bundle/state.
+    @objc private func navHardReload() {
+        logLine("Muse webview slot \(slot + 1) hard reload host=\(webView.url?.host ?? "?")")
+        webView.reloadFromOrigin()
+    }
+
+    /// dev105: the SPA can finish loading yet stay on its
+    /// "出错了" error boundary (2026-12-21 slot 5: load finish,
+    /// harvest and fetch all ok, page still wedged, no 503 in
+    /// flight). Probe the DOM after didFinish — the data fetch
+    /// that trips the boundary lands seconds later, so check at
+    /// 2.5s and 7s. Classification is deliberately strict: an
+    /// exact standalone error leaf AND no composer on screen,
+    /// so a conversation merely mentioning the phrase (composer
+    /// present) never triggers a clear.
+    private func scheduleErrorPageCheck() {
+        errorCheckGen += 1
+        let gen = errorCheckGen
+        for delay in [2.5, 7.0, 15.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.errorCheckGen == gen,
+                      self.webView.url?.host == "muse.ai",
+                      !self.webView.isLoading else { return }
+                let js = """
+                (() => {
+                  const composer = document.querySelector(
+                    'textarea, [contenteditable="true"]');
+                  const rawText = (document.body ? document.body.innerText : '')
+                    .trim();
+                  // dev111: composer + bottom bar can render while
+                  // the content area stays black/blank (2026-12-23
+                  // slots 3/4/5 after the site redeploy; slot 3
+                  // even logged a false 'page recovered'). A real
+                  // page carries sidebar/greeting/message text;
+                  // placeholder text is not in innerText, so a
+                  // near-empty body with a composer is a wedged
+                  // blank page, not health.
+                  if (composer && rawText.length >= 30) return 'ok';
+                  if (composer) return 'blank';
+                  const bodyText = rawText.toLowerCase();
+                  if (bodyText === 'timed out' || bodyText === 'timed out.' ||
+                      bodyText === 'timeout' || bodyText === 'gateway timeout' ||
+                      bodyText === '504 gateway timeout') return 'timeout';
+                  // dev112: plain-text server error pages beyond the
+                  // exact "timed out" (2026-12-23 slot 1:
+                  // "AsyncSocketException: timed out to start
+                  // connect, type = Timed out" — no composer, a
+                  // bare text node, classified unknown, recovery
+                  // never fired). A short body with no composer
+                  // carrying server-error vocabulary is the same
+                  // wedged page; a real conversation mentioning
+                  // these words has a composer and far more text,
+                  // so it can never match.
+                  if (rawText.length <= 300 &&
+                      /(exception|timed out|timeout|bad gateway|service unavailable|internal server error|connection (refused|reset|closed)|upstream|econnreset|socket hang up|^50[234]\\b)/.test(bodyText))
+                    return 'timeout';
+                  const leaves = document.querySelectorAll('div,span,p,h1,h2');
+                  for (const el of leaves) {
+                    if (el.children.length === 0) {
+                      const t = (el.textContent || '').trim();
+                      if (t === '出错了' || t === '出错了。' ||
+                          t === 'Something went wrong' ||
+                          t === 'Something went wrong.') return 'error';
+                    }
+                  }
+                  return 'unknown';
+                })()
+                """
+                self.webView.evaluateJavaScript(js) { [weak self] result, _ in
+                    guard let self, self.errorCheckGen == gen else { return }
+                    switch result as? String {
+                    case "ok":
+                        if self.errorRecoveries > 0 || self.timeoutRecoveries > 0 {
+                            logLine("Muse webview slot \(self.slot + 1) page recovered errorAttempts=\(self.errorRecoveries) timeoutAttempts=\(self.timeoutRecoveries)")
+                            self.errorRecoveries = 0
+                            self.timeoutRecoveries = 0
+                            self.timeoutRetryGen += 1
+                        }
+                    case "blank":
+                        // dev111: only trust blank on the 7s/15s
+                        // checks; at 2.5s the SPA may still be
+                        // painting its skeleton.
+                        if delay >= 7.0 {
+                            logLine("Muse webview slot \(self.slot + 1) blank page detected (composer only)")
+                            self.scheduleTimeoutRecovery()
+                        }
+                    case "timeout":
+                        logLine("Muse webview slot \(self.slot + 1) timed-out page detected")
+                        self.scheduleTimeoutRecovery()
+                    case "error":
+                        logLine("Muse webview slot \(self.slot + 1) error page detected")
+                        self.recoverErrorPage(manual: false)
+                    default:
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    /// dev106 timed-out recovery: gentle backoff reload of
+    /// the root page only — no cache/storage clearing, login
+    /// untouched. Delays grow 5s -> 300s, cap 8 attempts
+    /// (~17 minutes), so a server-side outage is ridden out
+    /// without hammering it; a healthy composer sighting or
+    /// any manual navigation cancels the pending retry.
+    private func scheduleTimeoutRecovery() {
+        let delays: [Double] = [5, 15, 30, 60, 120, 180, 300, 300]
+        guard timeoutRecoveries < delays.count else {
+            logLine("Muse webview slot \(slot + 1) timed-out recovery giving up after \(delays.count) attempts (manual: Cmd+R or right-click menu)")
+            return
+        }
+        let delay = delays[timeoutRecoveries]
+        timeoutRecoveries += 1
+        errorCheckGen += 1
+        timeoutRetryGen += 1
+        let gen = timeoutRetryGen
+        let attempt = timeoutRecoveries
+        logLine("Muse webview slot \(slot + 1) timed-out recovery attempt=\(attempt) reloadIn=\(Int(delay))s (no cache clear)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.timeoutRetryGen == gen,
+                  self.webView.url?.host == "muse.ai",
+                  !self.webView.isLoading else { return }
+            // dev111: last-moment health re-probe (blank-page
+            // case: content may have painted during the wait).
+            let probe = "(() => { const c = document.querySelector('textarea, [contenteditable=\"true\"]'); const t = (document.body ? document.body.innerText : '').trim(); return (c && t.length >= 30) ? 'ok' : 'bad'; })()"
+            self.webView.evaluateJavaScript(probe) { [weak self] result, _ in
+                guard let self, self.timeoutRetryGen == gen else { return }
+                if (result as? String) == "ok" {
+                    logLine("Muse webview slot \(self.slot + 1) page recovered before retry (stand down)")
+                    self.errorRecoveries = 0
+                    self.timeoutRecoveries = 0
+                    return
+                }
+                var req = URLRequest(url: URL(string: "https://muse.ai/")!)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                self.webView.load(req)
+            }
+        }
+    }
+
+    /// dev105 recovery: clear this account store's cache and
+    /// site storage — cookies excluded, so the login survives
+    /// and no re-login is needed — then load the root page
+    /// ignoring cache. Automatic attempts cap at 3; a manual
+    /// request (menu / Cmd+Option+R) resets the counter.
+    private func recoverErrorPage(manual: Bool) {
+        if manual {
+            errorRecoveries = 0
+            timeoutRecoveries = 0
+            timeoutRetryGen += 1
+        }
+        guard errorRecoveries < 3 else {
+            logLine("Muse webview slot \(slot + 1) error-page recovery giving up after 3 attempts (manual: right-click menu or Cmd+Option+R)")
+            return
+        }
+        errorRecoveries += 1
+        errorCheckGen += 1
+        let attempt = errorRecoveries
+        logLine("Muse webview slot \(slot + 1) error-page recovery attempt=\(attempt) manual=\(manual) clearing cache+storage (cookies kept)")
+        let types: Set<String> = [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache,
+            WKWebsiteDataTypeFetchCache,
+            WKWebsiteDataTypeServiceWorkerRegistrations,
+            WKWebsiteDataTypeLocalStorage,
+            WKWebsiteDataTypeSessionStorage,
+            WKWebsiteDataTypeIndexedDBDatabases,
+            WKWebsiteDataTypeWebSQLDatabases,
+        ]
+        webView.stopLoading()
+        webView.configuration.websiteDataStore
+            .removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
+                guard let self else { return }
+                var req = URLRequest(url: URL(string: "https://muse.ai/")!)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                self.webView.load(req)
+            }
+    }
+
+    /// dev104 load watchdog chain: while this generation's
+    /// navigation is still loading, reload every 25s. A reload
+    /// that starts a fresh navigation bumps the generation in
+    /// didStartProvisionalNavigation and arms its own chain, so
+    /// this one bails on the guard instead of doubling up; a
+    /// reload that starts nothing keeps this chain retrying
+    /// until didFinish/didFail bumps the generation.
+    private func scheduleLoadWatchdog(gen: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
+            guard let self, self.loadWatchGen == gen,
+                  self.webView.isLoading else { return }
+            logLine("Muse webview slot \(self.slot + 1) load watchdog reload host=\(self.webView.url?.host ?? "?")")
+            self.webView.reload()
+            self.scheduleLoadWatchdog(gen: gen)
+        }
+    }
+
+    private func updateNavBar() {
+        backButton?.isEnabled = webView.canGoBack
+        forwardButton?.isEnabled = webView.canGoForward
+        let host = webView.url?.host ?? "muse.ai"
+        hostLabel?.stringValue = host
+        // dev97: capsule only off the main site (auth chain counts
+        // as home so login stays clean); back on muse.ai it hides
+        // even though canGoForward may still be true.
+        let onMainSite = host == "muse.ai" || host == "auth.muse.ai"
+        navCapsule?.isHidden = onMainSite
+        if !onMainSite, let capsule = navCapsule {
+            let textW = (host as NSString).size(
+                withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width
+            let w = min(330, max(170, 98 + ceil(textW) + 14))
+            if capsule.frame.width != w {
+                capsule.frame.size.width = w
+                hostLabel?.frame.size.width = w - 98 - 10
+            }
+        }
+    }
+
+    /// Title to restore after a flash sequence, captured only by
+    /// the first flash; nil when no flash is showing (dev115).
+    private var flashRestoreTitle: String?
+    private var flashGen = 0
+
     /// Brief title-bar confirmation (the add-to-shortcuts click
     /// otherwise changes nothing visible in this window).
+    /// dev115: overlapping flashes used to capture the previous
+    /// flash text as the restore target — a download finishing
+    /// inside the 1.6s start-flash window restored
+    /// "正在下载：…" for good (user screenshot 2026-12-30).
+    /// Capture the real title once per sequence and let only the
+    /// latest flash's timer restore it.
     func flashTitle(_ text: String) {
         guard let w = window else { return }
-        let old = w.title
+        if flashRestoreTitle == nil { flashRestoreTitle = w.title }
+        flashGen += 1
+        let gen = flashGen
         w.title = text
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
-            if self?.window?.title == text { self?.window?.title = old }
+            guard let self, self.flashGen == gen else { return }
+            if self.window?.title == text, let restore = self.flashRestoreTitle {
+                self.window?.title = restore
+            }
+            self.flashRestoreTitle = nil
         }
     }
 
@@ -1781,6 +5438,22 @@ final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavig
     /// browser may be signed in to the other account), everything
     /// else goes to the default browser so the conversation the
     /// user is reading stays put.
+    // dev114 voice/camera (user report 2026-12-27 "语音对话会失败"):
+    // this delegate was never implemented on Mac and Info.plist had
+    // no microphone/camera usage description, so getUserMedia in
+    // the web window failed before any system prompt could appear
+    // (iOS already grants on the app host since v0.11.0). Grant on
+    // muse.ai, system prompt elsewhere; log every decision so a
+    // future failure is visible in quotameter.log.
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        let host = origin.host
+        let grant = host == "muse.ai" || host.hasSuffix(".muse.ai")
+        logLine("Muse webview slot \(slot) media capture type=\(type.rawValue) host=\(host) decision=\(grant ? "grant" : "prompt")")
+        decisionHandler(grant ? .grant : .prompt)
+    }
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard let url = navigationAction.request.url else { return nil }
         if navigationAction.shouldPerformDownload {
@@ -1859,10 +5532,15 @@ final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavig
             // Drop the holder on the next runloop turn, after
             // AppKit has finished the close animation that still
             // references the window and its content.
-            DispatchQueue.main.async { self?.authPopups.removeAll { $0 === holder } }
+            DispatchQueue.main.async {
+                self?.authPopups.removeAll { $0 === holder }
+                self?.onVisibilityChanged?()
+                if let self { self.onSessionMayHaveChanged?(self) }
+            }
         }
         authPopups.append(holder)
         win.center()
+        NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
         logLine("Muse webview slot \(slot) auth popup opened")
         return popup
@@ -1881,7 +5559,71 @@ final class ClaudeWebWindowController: NSWindowController, WKUIDelegate, WKNavig
     /// without recording URLs, which carry OAuth state values.
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if authPopups.contains(where: { $0.webView === webView }) {
-            logLine("Muse webview slot \(slot) auth popup nav -> \(webView.url?.host ?? "?")")
+            logLine("Muse webview slot \(slot + 1) auth popup nav -> \(webView.url?.host ?? "?")")
+        } else if webView === self.webView {
+            // dev95 load probe: host only, never the full URL.
+            logLine("Muse webview slot \(slot + 1) load start host=\(webView.url?.host ?? "?") key=\(window?.isKeyWindow ?? false)")
+            updateNavBar()
+            // dev103 load watchdog, dev104 uncapped: a navigation
+            // still unfinished after 25s is stuck (dead socket /
+            // hung provisional); keep reloading every 25s until
+            // it finishes instead of giving up after one retry.
+            loadWatchGen += 1
+            scheduleLoadWatchdog(gen: loadWatchGen)
+            // dev106: any fresh navigation supersedes a pending
+            // timed-out backoff retry.
+            timeoutRetryGen += 1
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
+        loadWatchGen += 1
+        logLine("Muse webview slot \(slot + 1) load finish host=\(webView.url?.host ?? "?") key=\(window?.isKeyWindow ?? false)")
+        updateNavBar()
+        // dev99: landing on muse.ai is where a re-login ends;
+        // let the delegate harvest right away instead of waiting
+        // for hide/manual refresh.
+        if webView.url?.host == "muse.ai" {
+            onSessionMayHaveChanged?(self)
+            scheduleErrorPageCheck()
+        }
+        // dev96: re-hand focus only when this load belongs to a
+        // fresh show/jump intent. A kept-alive background window
+        // finishing a load must not pull activation or key
+        // status away from the window the user is looking at
+        // (observed 2026-12-15).
+        if let win = window, win.isVisible, !win.isMiniaturized,
+           Date().timeIntervalSince(lastFocusRequestAt) < 15,
+           (!win.isKeyWindow || win.firstResponder !== webView) {
+            focusWebView(reason: "load-finish")
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
+        let cancelled = (error as NSError).code == NSURLErrorCancelled
+        if !cancelled { loadWatchGen += 1 }
+        logLine("Muse webview slot \(slot + 1) load fail host=\(webView.url?.host ?? "?") err=\(error.localizedDescription)")
+        // dev107: a failed main-site navigation leaves a blank
+        // window and nothing retries (2026-12-22 11:10 slot 4:
+        // watchdog reloads, then provisional timeout, then
+        // silence). Ride it out with the same gentle backoff
+        // as the timed-out page; login/cache untouched.
+        if !cancelled, webView.url?.host == "muse.ai" {
+            scheduleTimeoutRecovery()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
+        let cancelled = (error as NSError).code == NSURLErrorCancelled
+        if !cancelled { loadWatchGen += 1 }
+        logLine("Muse webview slot \(slot + 1) load provisional fail host=\(webView.url?.host ?? "?") err=\(error.localizedDescription)")
+        // dev107: see didFail — blank window after a provisional
+        // timeout must keep retrying with backoff, not sit white.
+        if !cancelled, webView.url?.host == "muse.ai" {
+            scheduleTimeoutRecovery()
         }
     }
 
@@ -2218,6 +5960,301 @@ private enum DispBright {
     static func externalIDs() -> [CGDirectDisplayID] { onlineIDs().filter { CGDisplayIsBuiltin($0) == 0 } }
 }
 
+// dev79: DiskArbitration callbacks are plain C function pointers, so
+// they forward through the context pointer to the delegate. The DA
+// session is scheduled on the main run loop, so these run on main.
+private func qmDiskAppeared(_ disk: DADisk, _ ctx: UnsafeMutableRawPointer?) {
+    guard let ctx = ctx else { return }
+    Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue().noteExtDisk(disk, disappeared: false)
+}
+
+private func qmDiskDisappeared(_ disk: DADisk, _ ctx: UnsafeMutableRawPointer?) {
+    guard let ctx = ctx else { return }
+    Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue().noteExtDisk(disk, disappeared: true)
+}
+
+private func qmDiskDescChanged(_ disk: DADisk, _ keys: CFArray, _ ctx: UnsafeMutableRawPointer?) {
+    guard let ctx = ctx else { return }
+    Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue().noteExtDisk(disk, disappeared: false)
+}
+
+private let qmWidgetRefreshSignal = Notification.Name("qmWidgetRefreshSignal")
+
+/// Darwin notifications carry only a name (no payload), so the
+/// widget intent first writes a marker into the App Group
+/// container, then posts this signal; the resident app reads and
+/// clears the marker when it wakes (dev90).
+private func qmWidgetRefreshDarwinCallback(
+    _ center: CFNotificationCenter?,
+    _ observer: UnsafeMutableRawPointer?,
+    _ name: CFNotificationName?,
+    _ object: UnsafeRawPointer?,
+    _ userInfo: CFDictionary?
+) {
+    NotificationCenter.default.post(name: qmWidgetRefreshSignal, object: nil)
+}
+
+/// dev93 one-shot staged renewal probe (slots 1/2 only, manual
+/// deep-link trigger, zero resident cost): which activity, if
+/// any, moves the server-side hatch_sess expiry? Stage 1 is a
+/// single POST /api/auth/check with the account mirror; stage 2
+/// is a full page startup in a hidden/offscreen web view on the
+/// account's own data store, dwelling 60 s after load so the
+/// startup sequence (auth/check -> session -> hatch/token ->
+/// vm/wake -> WS) can complete. The criterion is hatch_sess
+/// expiry displacement, read from cookie attributes only —
+/// values are never logged. Stage 3 (a real conversation) is
+/// deliberately not automated; if stages 1-2 do not move the
+/// expiry, the user sends one message by hand and we re-read.
+final class RenewalProbeController: NSObject, WKNavigationDelegate {
+    private let slot: Int
+    private let storeID: String
+    private let client: ClaudeClient
+    private let harvest: (@escaping (Bool) -> Void) -> Void
+    private let done: () -> Void
+    private var window: NSWindow?
+    private var webView: WKWebView?
+    private var baseline: Date?
+    private var baselineReadable = false
+    private var stage1: Date?
+    private var stage1Readable = false
+    private var loadFinished = false
+    private var finished = false
+    private var timeoutWork: DispatchWorkItem?
+    private var dwellWork: DispatchWorkItem?
+
+    init(slot: Int, storeID: String, client: ClaudeClient,
+         harvest: @escaping (@escaping (Bool) -> Void) -> Void,
+         done: @escaping () -> Void) {
+        self.slot = slot
+        self.storeID = storeID
+        self.client = client
+        self.harvest = harvest
+        self.done = done
+    }
+
+    private func fmt(_ d: Date?) -> String {
+        guard let d else { return "none" }
+        let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return df.string(from: d)
+    }
+
+    private func delta(_ from: Date?, _ to: Date?) -> String {
+        guard let from, let to else { return "unknown" }
+        return "\(Int(to.timeIntervalSince(from)))s"
+    }
+
+    /// Read hatch_sess expiry from the account store. A cold
+    /// store can read empty while its on-disk cookies are intact
+    /// (dev48), so unreadable is reported separately from a
+    /// readable store with no session cookie.
+    private func readSessExpiry(label: String,
+                                completion: @escaping (Bool, Date?) -> Void) {
+        guard let uuid = UUID(uuidString: storeID) else {
+            logLine("probe renewal acct=\(slot + 1) \(label) readable=false expiry=none reason=bad-store-id")
+            completion(false, nil); return
+        }
+        WKWebsiteDataStore(forIdentifier: uuid).httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self else { completion(false, nil); return }
+            let mine = cookies.filter { $0.domain.hasSuffix("muse.ai") }
+            let sess = mine.first { $0.name == "hatch_sess" }
+            let readable = !mine.isEmpty
+            logLine("probe renewal acct=\(self.slot + 1) \(label) readable=\(readable) sessPresent=\(sess != nil) expiry=\(self.fmt(sess?.expiresDate))")
+            completion(readable, sess?.expiresDate)
+        }
+    }
+
+    func start() {
+        logLine("probe renewal acct=\(slot + 1) start stages=auth-check,hidden-startup")
+        // Create the hidden web view first (no load yet): creating
+        // it warms the account store so the baseline expiry read
+        // can see on-disk cookies, without any page activity.
+        let config = WKWebViewConfiguration()
+        if let uuid = UUID(uuidString: storeID) {
+            config.websiteDataStore = WKWebsiteDataStore(forIdentifier: uuid)
+        }
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1080, height: 760),
+                           configuration: config)
+        wv.customUserAgent = kSafariUA
+        wv.navigationDelegate = self
+        let win = NSWindow(contentRect: NSRect(x: -1600, y: -1600, width: 1080, height: 760),
+                           styleMask: [.titled], backing: .buffered, defer: false)
+        win.contentView = wv
+        win.alphaValue = 0.01
+        win.ignoresMouseEvents = true
+        win.isReleasedWhenClosed = false
+        win.orderFrontRegardless()
+        webView = wv
+        window = win
+        readSessExpiry(label: "baseline") { [weak self] readable, expiry in
+            guard let self else { return }
+            if readable {
+                self.baselineReadable = true
+                self.baseline = expiry
+                self.stage1AuthCheck()
+            } else {
+                // One retry after the store has had a moment to warm.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    guard let self else { return }
+                    self.readSessExpiry(label: "baseline-retry") { readable2, expiry2 in
+                        self.baselineReadable = readable2
+                        self.baseline = expiry2
+                        self.stage1AuthCheck()
+                    }
+                }
+            }
+        }
+    }
+
+    private func stage1AuthCheck() {
+        client.authCheckProbe { [weak self] status, cookies, authBounce, bodyKeys in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                var seen = Set<String>()
+                let setNames = cookies.map { $0.name }.filter { seen.insert($0).inserted }
+                let sessCookie = cookies.first { $0.name == "hatch_sess" }
+                logLine("probe renewal acct=\(self.slot + 1) stage1 auth-check status=\(status) auth=\(authBounce) bodyKeys=[\(bodyKeys.joined(separator: ","))] set=[\(setNames.joined(separator: ","))] sessSetExpiry=\(self.fmt(sessCookie?.expiresDate))")
+                guard status == 200, !authBounce else {
+                    self.readSessExpiry(label: "stage1-after") { readable, expiry in
+                        self.stage1Readable = readable
+                        self.stage1 = expiry
+                        logLine("probe renewal acct=\(self.slot + 1) stage1 delta=\(self.delta(self.baseline, expiry)) merged=false reason=non-200-or-auth")
+                        self.stage2HiddenStartup()
+                    }
+                    return
+                }
+                // Merge usable rotation into the store (attributes
+                // intact), then read expiry back. Empty/expired
+                // values never merge (dev91 lesson).
+                let now = Date()
+                let usable = cookies.filter {
+                    $0.domain.hasSuffix("muse.ai") && !$0.value.isEmpty
+                        && ($0.expiresDate.map { $0 > now } ?? true)
+                }
+                let mergedNames = Array(Set(usable.map { $0.name })).sorted()
+                guard let uuid = UUID(uuidString: self.storeID), !usable.isEmpty else {
+                    self.readSessExpiry(label: "stage1-after") { readable, expiry in
+                        self.stage1Readable = readable
+                        self.stage1 = expiry
+                        logLine("probe renewal acct=\(self.slot + 1) stage1 delta=\(self.delta(self.baseline, expiry)) merged=[]")
+                        self.harvestThenStage2()
+                    }
+                    return
+                }
+                let store = WKWebsiteDataStore(forIdentifier: uuid).httpCookieStore
+                let group = DispatchGroup()
+                for c in usable { group.enter(); store.setCookie(c) { group.leave() } }
+                group.notify(queue: .main) { [weak self] in
+                    guard let self else { return }
+                    self.readSessExpiry(label: "stage1-after") { readable, expiry in
+                        self.stage1Readable = readable
+                        self.stage1 = expiry
+                        logLine("probe renewal acct=\(self.slot + 1) stage1 delta=\(self.delta(self.baseline, expiry)) merged=[\(mergedNames.joined(separator: ","))]")
+                        self.harvestThenStage2()
+                    }
+                }
+            }
+        }
+    }
+
+    private func harvestThenStage2() {
+        harvest { [weak self] found in
+            guard let self else { return }
+            logLine("probe renewal acct=\(self.slot + 1) stage1 harvest found=\(found)")
+            self.stage2HiddenStartup()
+        }
+    }
+
+    private func stage2HiddenStartup() {
+        guard let wv = webView else { finish(reason: "no-webview"); return }
+        logLine("probe renewal acct=\(slot + 1) stage2 hidden-startup load begin")
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, !self.finished else { return }
+            logLine("probe renewal acct=\(self.slot + 1) stage2 load timeout finished=\(self.loadFinished)")
+            self.finishStage2(reason: "timeout")
+        }
+        timeoutWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 100, execute: timeout)
+        wv.load(URLRequest(url: URL(string: "https://muse.ai/")!))
+    }
+
+    /// Page state without content: ready/visibility plus which
+    /// startup endpoints the resource timeline saw (path
+    /// categories only, never URLs or values).
+    private func logPageState(label: String, completion: @escaping () -> Void) {
+        let js = "(()=>{const ps=performance.getEntriesByType('resource').map(r=>{try{return new URL(r.name).pathname}catch(e){return ''}});return [document.readyState,document.visibilityState,ps.some(p=>p.includes('/api/auth/check')),ps.some(p=>p.includes('/api/session')),ps.some(p=>p.includes('/api/hatch/token')),ps.some(p=>p.includes('/api/hatch/vm/wake'))].join('|')})()"
+        webView?.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self else { completion(); return }
+            logLine("probe renewal acct=\(self.slot + 1) stage2 \(label) state=\(result as? String ?? "unreadable")")
+            completion()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView, !loadFinished else { return }
+        loadFinished = true
+        timeoutWork?.cancel()
+        let host = webView.url?.host ?? "none"
+        logLine("probe renewal acct=\(slot + 1) stage2 didFinish host=\(host) dwell=60s")
+        logPageState(label: "at-finish") { [weak self] in
+            guard let self, !self.finished else { return }
+            let dwell = DispatchWorkItem { [weak self] in
+                guard let self, !self.finished else { return }
+                self.finishStage2(reason: "dwell-done")
+            }
+            self.dwellWork = dwell
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: dwell)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView, !finished else { return }
+        logLine("probe renewal acct=\(slot + 1) stage2 didFail code=\((error as NSError).code)")
+        finishStage2(reason: "didFail")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView, !finished else { return }
+        logLine("probe renewal acct=\(slot + 1) stage2 didFailProvisional code=\((error as NSError).code)")
+        finishStage2(reason: "didFailProvisional")
+    }
+
+    private func finishStage2(reason: String) {
+        guard !finished else { return }
+        finished = true
+        timeoutWork?.cancel(); dwellWork?.cancel()
+        logPageState(label: "at-end") { [weak self] in
+            guard let self else { return }
+            self.harvest { found in
+                logLine("probe renewal acct=\(self.slot + 1) stage2 harvest found=\(found) reason=\(reason)")
+                self.readSessExpiry(label: "stage2-after") { readable, expiry in
+                    logLine("probe renewal acct=\(self.slot + 1) summary baselineReadable=\(self.baselineReadable) baseline=\(self.fmt(self.baseline)) stage1Readable=\(self.stage1Readable) stage1=\(self.fmt(self.stage1)) stage1Delta=\(self.delta(self.baseline, self.stage1)) stage2Readable=\(readable) stage2=\(self.fmt(expiry)) stage2DeltaFromStage1=\(self.delta(self.stage1, expiry)) stage2DeltaFromBaseline=\(self.delta(self.baseline, expiry))")
+                    self.cleanup()
+                }
+            }
+        }
+    }
+
+    private func finish(reason: String) {
+        guard !finished else { return }
+        finished = true
+        logLine("probe renewal acct=\(slot + 1) aborted reason=\(reason)")
+        cleanup()
+    }
+
+    private func cleanup() {
+        timeoutWork?.cancel(); dwellWork?.cancel()
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        window?.orderOut(nil)
+        window?.close()
+        webView = nil
+        window = nil
+        logLine("probe renewal acct=\(slot + 1) done")
+        done()
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private var claudeClients: [ClaudeClient] = []
     private let codexClient = CodexClient()
@@ -2258,6 +6295,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private let netCapDown = TipTextField.makeLabel("")
     private let netCapUp = TipTextField.makeLabel("")
     private let netStats = TipTextField.makeLabel("")
+    private let extDriveBox = NSStackView()
+    private var extDrives: [(id: String, name: String, mounted: Bool)] = []
+    private var daSession: DASession?
     private var sysNetW: [NSLayoutConstraint] = []
     private var netPrev: (inB: UInt32, outB: UInt32, time: Date)?
     private var netTotalIn: UInt64 = 0
@@ -2281,6 +6321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         return (v >= 600 && v <= 900) ? CGFloat(v) : 798
     }()
     private var sysInnerW: [NSLayoutConstraint] = []
+    private var sysBtnRowW: NSLayoutConstraint?
     private var sysColW: [NSLayoutConstraint] = []
     private var sysDragStartWidth: CGFloat?
     private func sysColWidth() -> CGFloat { (sysPanelWidth - 22 - 20) / 3 }
@@ -2314,6 +6355,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             let c = ClaudeClient(cookieKey: claudeCookieKey(a.id))
             c.slot = i
             c.healer = { [weak self] done in self?.healClaudeCookie(slot: i, done: done) }
+            c.onOkRotation = { [weak self] cookies in
+                DispatchQueue.main.async { self?.mergeFetchRotationCookies(slot: i, cookies: cookies) }
+            }
             return c
         }
         claudeUsages = [ClaudeUsage?](repeating: nil, count: accounts.count)
@@ -2351,17 +6395,408 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         guard let id = claudeAccountID(at: i),
               let uuid = UUID(uuidString: claudeAccounts()[i].storeID) else { done(false); return }
         let store = WKWebsiteDataStore(forIdentifier: uuid)
-        store.httpCookieStore.getAllCookies { cookies in
-            let mine = cookies.filter { $0.domain.hasSuffix("muse.ai") && !$0.value.isEmpty }
-            guard !mine.isEmpty else { done(false); return }
-            let header = mine.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        store.httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self else { done(false); return }
             let key = claudeCookieKey(id)
-            if UserDefaults.standard.string(forKey: key) != header {
+            let oldHeader = UserDefaults.standard.string(forKey: key) ?? ""
+            let mine = cookies.filter { $0.domain.hasSuffix("muse.ai") && !$0.value.isEmpty }
+            guard !mine.isEmpty else {
+                if self.cookieIntegrityHarvestProbed.insert(i).inserted {
+                    logLine(cookieIntegrityLine(slot: i, reason: "harvest-empty",
+                                                store: cookies, mirrorHeader: oldHeader))
+                }
+                done(false); return
+            }
+            // dev113 harvest落仓核查: a rotation merged from an ok
+            // fetch may be newer than this store read. If the
+            // store still holds the superseded hatch_sess and the
+            // window has not been opened since the merge, seed
+            // the store and keep the mirror — harvesting the
+            // stale store would resurrect the old cookie and the
+            // rotation loop (and app sign-outs) would resume.
+            if let seed = self.pendingStoreSeed[i] {
+                let seedSess = seed.cookies.last { $0.name == "hatch_sess" }?.value
+                let storeSess = mine.first { $0.name == "hatch_sess" }?.value
+                let openedSince = (self.lastWebActivity(slot: i) ?? .distantPast) > seed.at
+                self.pendingStoreSeed[i] = nil
+                if let seedSess, storeSess != seedSess, !openedSince {
+                    let group = DispatchGroup()
+                    for c in seed.cookies { group.enter(); store.httpCookieStore.setCookie(c) { group.leave() } }
+                    group.notify(queue: .main) {
+                        logLine("probe harvest-stale-store acct=\(i + 1) seeded names=[\(Array(Set(seed.cookies.map { $0.name })).sorted().joined(separator: ","))] mirror kept")
+                    }
+                    done(true); return
+                }
+            }
+            let header = mine.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            // Store read order is arbitrary; an order-only diff is
+            // not a rotation and must not reset the activity clock.
+            func pairSet(_ h: String) -> [String] {
+                h.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }.sorted()
+            }
+            let changed = pairSet(oldHeader) != pairSet(header)
+            // dev92 guards: a store read that lacks hatch_sess, or
+            // returns only a small subset of the mirror's names
+            // (a cold store warmed by the session ping's merge),
+            // must never overwrite the full mirror — fetch rides
+            // the old mirror and its outcome decides.
+            let mineNames = mine.map { $0.name }
+            let mirrorNames = cookieMirrorNames(oldHeader)
+            let partial = !mirrorNames.isEmpty
+                && Set(mineNames).isSubset(of: Set(mirrorNames))
+                && mine.count <= max(2, mirrorNames.count / 2)
+            if !mineNames.contains("hatch_sess") || partial {
+                logLine(cookieIntegrityLine(slot: i,
+                                            reason: partial ? "harvest-partial" : "harvest-no-session",
+                                            store: cookies, mirrorHeader: oldHeader))
+                done(true); return
+            }
+            if changed {
                 UserDefaults.standard.set(header, forKey: key)
                 logLine("Muse[\(i + 1)] web cookie harvested (\(mine.count) cookies)")
+                self.noteWebActivity(slot: i, reason: "harvest-change")
+                self.scheduleAutoRefreshAfterHarvest(slot: i)
+            }
+            if changed || self.cookieIntegrityHarvestProbed.insert(i).inserted {
+                logLine(cookieIntegrityLine(slot: i,
+                                            reason: changed ? "harvest-change" : "harvest-first",
+                                            store: cookies,
+                                            mirrorHeader: changed ? header : oldHeader))
             }
             done(true)
         }
+    }
+
+    /// dev99: a harvest saw this slot's session change (the
+    /// usual case is a re-login landing). Refresh the account
+    /// without waiting for a manual click. Debounced 1.2 s and
+    /// coalescing per slot: a login chain rotating cookies a
+    /// few times in a row produces one fetch with the final
+    /// cookie. If a fetch is already in flight when the timer
+    /// fires, retry a few times rather than drop the refresh —
+    /// the in-flight fetch may predate the new cookie.
+    private func scheduleAutoRefreshAfterHarvest(slot i: Int, retries: Int = 0) {
+        autoRefreshWork[i]?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.autoRefreshWork[i] = nil
+            guard self.claudeClients.indices.contains(i) else { return }
+            if self.claudeFetching.indices.contains(i), self.claudeFetching[i] {
+                if retries < 10 {
+                    self.scheduleAutoRefreshAfterHarvest(slot: i, retries: retries + 1)
+                } else {
+                    logLine("Muse[\(i + 1)] auto refresh after harvest dropped (fetch busy)")
+                }
+                return
+            }
+            logLine("Muse[\(i + 1)] auto refresh after harvest")
+            self.fetchClaudeAccount(i)
+        }
+        autoRefreshWork[i] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    // MARK: - Session expiry: activity, experiments, reminders
+    //
+    // The server-side hatch_sess session dies after ~7 days
+    // (dev93 correction: the dev92 ~24 h model was wrong — the
+    // 4/5 deaths aligned to login + 7 days, and a brief window
+    // open on day 6 did not move the boundary). Background
+    // fetches do not renew it (dev91), and official frontend
+    // code has no renewal timer: renewal is server-side
+    // accounting for some qualifying activity, still unknown.
+    // Pieces: an integrity probe (harvest + launch), a
+    // /api/session ping experiment on slots 4/5 with slot 3 as
+    // control (readout after 2026-12-15 15:40 JST; /api/session
+    // is a VM-inventory endpoint, so expectations are low), a
+    // one-shot staged renewal probe on slots 1/2 (dev93), and
+    // an expiry reminder at ~6 days. All of it rides the
+    // existing fetch cycle and 30 s scheduler tick — no new
+    // resident timers or processes.
+
+    private func lastWebActivityKey(_ id: String) -> String { "qm_claude_last_web_activity_" + id }
+    private func expiryRemindedKey(_ id: String) -> String { "qm_claude_expiry_reminded_for_" + id }
+    private func signedOutNotifiedKey(_ id: String) -> String { "qm_claude_signedout_notified_for_" + id }
+
+    private func lastWebActivity(slot i: Int) -> Date? {
+        guard let id = claudeAccountID(at: i) else { return nil }
+        let t = UserDefaults.standard.double(forKey: lastWebActivityKey(id))
+        return t > 0 ? Date(timeIntervalSince1970: t) : nil
+    }
+
+    /// Record real web-window activity (window shown, or a
+    /// harvest that saw the session rotate). Background fetches
+    /// and session pings deliberately do not count: whether the
+    /// ping renews is the open experiment question.
+    private func noteWebActivity(slot i: Int, reason: String) {
+        guard let id = claudeAccountID(at: i) else { return }
+        let d = UserDefaults.standard
+        d.set(Date().timeIntervalSince1970, forKey: lastWebActivityKey(id))
+        d.removeObject(forKey: expiryRemindedKey(id))
+        d.removeObject(forKey: signedOutNotifiedKey(id))
+        logLine("claude session activity acct=\(i + 1) reason=\(reason)")
+    }
+
+    /// First dev92 launch has no activity history; baseline every
+    /// web account at now so the reminder clock starts from a
+    /// known point instead of firing (or never firing) blind.
+    private func seedSessionActivityBaselines() {
+        for i in claudeAccounts().indices where claudeCookieMode(i) == "web" {
+            if lastWebActivity(slot: i) == nil {
+                noteWebActivity(slot: i, reason: "baseline")
+            }
+        }
+    }
+
+    /// Launch round of the integrity probe: passive store reads
+    /// only — no window opens, no network, slot 3 included.
+    private func probeCookieIntegrityAtLaunch() {
+        for i in claudeAccounts().indices {
+            guard let id = claudeAccountID(at: i),
+                  let uuid = UUID(uuidString: claudeAccounts()[i].storeID) else { continue }
+            let mirror = UserDefaults.standard.string(forKey: claudeCookieKey(id)) ?? ""
+            WKWebsiteDataStore(forIdentifier: uuid).httpCookieStore.getAllCookies { cookies in
+                logLine(cookieIntegrityLine(slot: i, reason: "launch",
+                                            store: cookies, mirrorHeader: mirror))
+            }
+        }
+    }
+
+    /// Slots 4/5 only, at most once per fetch cycle (25 min
+    /// throttle against manual refreshes), only after a
+    /// successful usage fetch — a signed-out slot joins
+    /// automatically once re-login harvest makes its fetch pass.
+    private func maybePingClaudeSession(slot i: Int) {
+        guard i == 3 || i == 4, claudeCookieMode(i) == "web",
+              claudeClients.indices.contains(i),
+              !sessionPingInFlight.contains(i) else { return }
+        if let last = lastSessionPing[i], Date().timeIntervalSince(last) < 1500 { return }
+        lastSessionPing[i] = Date()
+        sessionPingInFlight.insert(i)
+        claudeClients[i].pingSession { [weak self] status, cookies, authBounce, body in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.sessionPingInFlight.remove(i)
+                self.mergeSessionPingCookies(slot: i, status: status,
+                                             cookies: cookies, authBounce: authBounce,
+                                             body: body)
+            }
+        }
+    }
+
+    /// dev113: merge an ok fetch's Set-Cookie rotation into the
+    /// mirror header and, when readable, the window store.
+    /// Only ever called for .ok outcomes, so a signed-out
+    /// response's logged-out cookies can never land here
+    /// (dev91 guard kept). Empty/expired/foreign-domain values
+    /// are skipped; last value wins per name. Deliberately does
+    /// not note web activity — a background rotation is not the
+    /// qualifying activity that renews the ~7-day session.
+    private func mergeFetchRotationCookies(slot i: Int, cookies: [HTTPCookie]) {
+        let now = Date()
+        var byName: [String: HTTPCookie] = [:]
+        for c in cookies where c.domain.hasSuffix("muse.ai") && !c.value.isEmpty
+            && (c.expiresDate.map { $0 > now } ?? true) {
+            byName[c.name] = c
+        }
+        let usable = byName.values.sorted { $0.name < $1.name }
+        let setNames = Array(Set(cookies.map { $0.name })).sorted()
+        let mergedNames = usable.map { $0.name }
+        guard !usable.isEmpty, let id = claudeAccountID(at: i) else {
+            logLine("probe fetch-rotation acct=\(i + 1) set=[\(setNames.joined(separator: ","))] merged=[] reason=none-usable")
+            return
+        }
+        let key = claudeCookieKey(id)
+        var pairs: [(String, String)] = []
+        for part in (UserDefaults.standard.string(forKey: key) ?? "").split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            if kv.count == 2, !kv[0].isEmpty { pairs.append((kv[0], kv[1])) }
+        }
+        var changed = false
+        for c in usable {
+            if let idx = pairs.firstIndex(where: { $0.0 == c.name }) {
+                if pairs[idx].1 != c.value { pairs[idx].1 = c.value; changed = true }
+            } else {
+                pairs.append((c.name, c.value)); changed = true
+            }
+        }
+        if changed {
+            UserDefaults.standard.set(pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "; "),
+                                      forKey: key)
+        }
+        logLine("probe fetch-rotation acct=\(i + 1) set=[\(setNames.joined(separator: ","))] merged=[\(mergedNames.joined(separator: ","))] mirrorChanged=\(changed)")
+        guard claudeCookieMode(i) == "web",
+              claudeAccounts().indices.contains(i),
+              let uuid = UUID(uuidString: claudeAccounts()[i].storeID) else { return }
+        let store = WKWebsiteDataStore(forIdentifier: uuid)
+        store.httpCookieStore.getAllCookies { [weak self] stored in
+            let readable = stored.contains { $0.domain.hasSuffix("muse.ai") && $0.name == "hatch_sess" }
+            guard readable else {
+                // Cold store: remember the seed so the next
+                // harvest cannot overwrite the mirror with the
+                // store's superseded cookie.
+                self?.pendingStoreSeed[i] = (usable, Date())
+                logLine("probe fetch-rotation-store acct=\(i + 1) store=seed-pending")
+                return
+            }
+            self?.pendingStoreSeed[i] = nil
+            let group = DispatchGroup()
+            for c in usable { group.enter(); store.httpCookieStore.setCookie(c) { group.leave() } }
+            group.notify(queue: .main) {
+                logLine("probe fetch-rotation-store acct=\(i + 1) store=merged names=[\(mergedNames.joined(separator: ","))]")
+            }
+        }
+    }
+
+    /// Merge a session ping's Set-Cookie rotation into the mirror
+    /// header and, when the window store is readable, the store
+    /// itself (attributes intact). Auth bounces and non-200s
+    /// merge nothing: a signed-out response's fresh cookies are
+    /// a logged-out session and would overwrite the mirror with
+    /// it (dev91). Empty/expired values are skipped for the same
+    /// reason. A cold-or-empty store is left alone — seeding it
+    /// with only the rotated subset could later harvest back
+    /// over the full mirror (the harvest partial guard is the
+    /// second line of defence).
+    private func mergeSessionPingCookies(slot i: Int, status: Int,
+                                         cookies: [HTTPCookie], authBounce: Bool,
+                                         body: String) {
+        var seen = Set<String>()
+        let setNames = cookies.map { $0.name }.filter { seen.insert($0).inserted }
+        // Body shape only (top-level JSON keys, never values): a
+        // 200 that still says user/session is null is a signed-out
+        // answer and its cookies must not merge.
+        var bodyKeys: [String] = []
+        if let data = body.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            bodyKeys = obj.keys.sorted()
+        }
+        let bodySignedOut = body.range(of: "\"user\"\\s*:\\s*null", options: .regularExpression) != nil
+            || body.range(of: "\"session\"\\s*:\\s*null", options: .regularExpression) != nil
+            || body.range(of: "\"authenticated\"\\s*:\\s*false", options: .regularExpression) != nil
+        guard status == 200, !authBounce, !bodySignedOut else {
+            logLine("probe session-ping acct=\(i + 1) status=\(status) auth=\(authBounce) bodyKeys=[\(bodyKeys.joined(separator: ","))] set=[\(setNames.joined(separator: ","))] merged=[] reason=no-merge")
+            return
+        }
+        let now = Date()
+        let usable = cookies.filter {
+            $0.domain.hasSuffix("muse.ai") && !$0.value.isEmpty
+                && ($0.expiresDate.map { $0 > now } ?? true)
+        }
+        let mergedNames = Array(Set(usable.map { $0.name })).sorted()
+        let skippedNames = Array(Set(setNames).subtracting(mergedNames)).sorted()
+        guard let id = claudeAccountID(at: i) else { return }
+        let key = claudeCookieKey(id)
+        var pairs: [(String, String)] = []
+        for part in (UserDefaults.standard.string(forKey: key) ?? "").split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            if kv.count == 2, !kv[0].isEmpty { pairs.append((kv[0], kv[1])) }
+        }
+        var changed = false
+        for c in usable {
+            if let idx = pairs.firstIndex(where: { $0.0 == c.name }) {
+                if pairs[idx].1 != c.value { pairs[idx].1 = c.value; changed = true }
+            } else {
+                pairs.append((c.name, c.value)); changed = true
+            }
+        }
+        if changed {
+            UserDefaults.standard.set(pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "; "),
+                                      forKey: key)
+        }
+        logLine("probe session-ping acct=\(i + 1) status=\(status) bodyKeys=[\(bodyKeys.joined(separator: ","))] set=[\(setNames.joined(separator: ","))] merged=[\(mergedNames.joined(separator: ","))] skipped=[\(skippedNames.joined(separator: ","))] mirrorChanged=\(changed)")
+        guard !usable.isEmpty,
+              let uuid = UUID(uuidString: claudeAccounts()[i].storeID) else { return }
+        let store = WKWebsiteDataStore(forIdentifier: uuid)
+        store.httpCookieStore.getAllCookies { stored in
+            let readable = stored.contains { $0.domain.hasSuffix("muse.ai") }
+            guard readable else {
+                logLine("probe session-ping-store acct=\(i + 1) store=skipped-cold-or-empty")
+                return
+            }
+            let group = DispatchGroup()
+            for c in usable { group.enter(); store.httpCookieStore.setCookie(c) { group.leave() } }
+            group.notify(queue: .main) {
+                logLine("probe session-ping-store acct=\(i + 1) store=merged names=[\(mergedNames.joined(separator: ","))]")
+            }
+        }
+    }
+
+    /// Experiment slots 3/4/5 stay reminder-silent until the
+    /// ping readout (2026-12-15 15:40 JST) has passed, so a
+    /// reminder click cannot renew or re-login a session and
+    /// contaminate the result. Suppression lifts at 16:00 JST
+    /// that day; the normal ~6-day rule applies from then on.
+    private var experimentReminderSuppressedUntil: Date {
+        var dc = DateComponents()
+        dc.year = 2026; dc.month = 12; dc.day = 15; dc.hour = 16
+        dc.timeZone = TimeZone(identifier: "Asia/Tokyo")
+        return Calendar(identifier: .gregorian).date(from: dc) ?? .distantPast
+    }
+
+    /// Expiry reminder fallback, checked on the existing 30 s
+    /// scheduler tick. A closed-window web account warns once
+    /// per activity cycle at ~6 days (one day before the ~7-day
+    /// server-side boundary); experiment slots (3 control,
+    /// 4/5 ping) are suppressed until the 2026-12-15 readout.
+    /// An open window suppresses the warning and refreshes the
+    /// activity clock hourly. Signed-out accounts are handled
+    /// by the signed-out notification in the fetch outcome.
+    private func checkClaudeSessionExpiry(now: Date) {
+        for i in claudeAccounts().indices where claudeCookieMode(i) == "web" {
+            guard let id = claudeAccountID(at: i),
+                  let activity = lastWebActivity(slot: i) else { continue }
+            let age = now.timeIntervalSince(activity)
+            if let wc = webWCs[i], wc.window?.isVisible == true {
+                if age > 3600 { noteWebActivity(slot: i, reason: "window-open") }
+                continue
+            }
+            guard !signedOutSlots.contains(i) else { continue }
+            let experiment = (i == 2 || i == 3 || i == 4)
+            if experiment, now < experimentReminderSuppressedUntil {
+                if age >= 6 * 86400 {
+                    let tag = "\(i)-\(Int(activity.timeIntervalSince1970))"
+                    if expiryDeferralLogged.insert(tag).inserted {
+                        logLine("claude session expiry reminder suppressed acct=\(i + 1) ageD=\(String(format: "%.1f", age / 86400)) until=2026-12-15 16:00 JST experiment=\(i == 2 ? "control" : "ping")")
+                    }
+                }
+                continue
+            }
+            guard age >= 6 * 86400 else { continue }
+            let cycle = activity.timeIntervalSince1970
+            guard UserDefaults.standard.double(forKey: expiryRemindedKey(id)) != cycle else { continue }
+            UserDefaults.standard.set(cycle, forKey: expiryRemindedKey(id))
+            notify(id: "claude-session-expiring-\(i + 1)-\(Int(cycle))",
+                   title: L("%@ 登录即将过期", claudeName(i)),
+                   body: L("距上次开窗已约 %d 天，点开网页窗重新登录", Int(age / 86400)))
+            logLine("claude session expiry reminder sent acct=\(i + 1) ageD=\(String(format: "%.1f", age / 86400))")
+        }
+    }
+
+    /// Signed-out notification, once per activity cycle; the
+    /// click lands in that account's web window (login page).
+    private func notifyClaudeSignedOut(slot i: Int, label: String) {
+        // Experiment slots stay silent until the 2026-12-15 ping
+        // readout: a click-through re-login before then would
+        // contaminate the result. Panel status still shows it.
+        if i == 2 || i == 3 || i == 4,
+           Date() < experimentReminderSuppressedUntil {
+            logLine("claude session signed-out reminder suppressed acct=\(i + 1) until=2026-12-15 16:00 JST")
+            return
+        }
+        guard let id = claudeAccountID(at: i) else { return }
+        let cycle = lastWebActivity(slot: i)?.timeIntervalSince1970
+            ?? (Date().timeIntervalSince1970 / 86400).rounded(.down)
+        guard UserDefaults.standard.double(forKey: signedOutNotifiedKey(id)) != cycle else { return }
+        UserDefaults.standard.set(cycle, forKey: signedOutNotifiedKey(id))
+        notify(id: "claude-session-expired-\(i + 1)-\(Int(cycle))",
+               title: L("%@ 登录已过期", label),
+               body: claudeCookieMode(i) == "web"
+                   ? L("登录已过期：打开网页窗重新登录")
+                   : L("登录已过期：重新粘贴 Cookie"))
+        logLine("claude session signed-out reminder sent acct=\(i + 1)")
     }
 
     private func claudeSurface(_ i: Int) -> String {
@@ -2400,10 +6835,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         // stamp is the store id, constant for the account's life.
         let stamp = webMode ? "web:" + claudeAccounts()[i].storeID : raw
         if webWCs[i] == nil || webStamps[i] != stamp {
-            webWCs[i]?.close()
+            if webWCs[i] != nil { releaseWebWindow(i) }
             let wc = ClaudeWebWindowController(cookies: webMode ? [] : museCookies(from: raw), stamp: stamp, slot: i, storeID: claudeAccounts()[i].storeID)
             wc.onAddToShortcuts = { [weak self] slot, name, url in
                 self?.addClaudeLinkFromWeb(slot: slot, name: name, url: url)
+            }
+            wc.shouldKeepAlive = { [weak self] in self?.webKeepAlive ?? false }
+            wc.onVisibilityChanged = { [weak self] in
+                self?.updateActivationPolicyForWebWindows()
+            }
+            wc.onHidden = { [weak self] hidden in
+                guard let self = self else { return }
+                self.touchWebLRU(hidden.slot)
+                // Harvest on hide so a session rotated while the
+                // window was up reaches the mirror promptly.
+                // Experiment slots 4/5 are never opened, so this
+                // cannot touch the ping readout.
+                self.harvestWebCookie(slot: hidden.slot) { _ in }
+            }
+            wc.onShown = { [weak self] shown in
+                guard let self = self else { return }
+                shown.reloadIfOutageWhileHidden(outageAt: self.lastNetworkOutageAt, reason: "deminiaturize")
+            }
+            wc.onSessionMayHaveChanged = { [weak self] changed in
+                // dev99: harvest on login landing / popup close;
+                // a changed cookie schedules the auto-refresh
+                // inside harvestWebCookieOnMain.
+                self?.harvestWebCookie(slot: changed.slot) { _ in }
             }
             wc.onClosed = { [weak self] closed in
                 guard let self = self else { return }
@@ -2413,8 +6871,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                 if self.webWCs[closed.slot] === closed {
                     self.webWCs[closed.slot] = nil
                     self.webStamps[closed.slot] = nil
+                    self.webLRU.removeAll { $0 == closed.slot }
                     logLine("Muse webview slot \(closed.slot + 1) released on close")
                 }
+                self.updateActivationPolicyForWebWindows()
             }
             webWCs[i] = wc
             webStamps[i] = stamp
@@ -2430,10 +6890,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     /// every account.
     private func showWebWindow(_ i: Int) {
         guard let wc = ensureWebWC(i) else { return }
+        noteWebActivity(slot: i, reason: "window-show")
         wc.window?.title = L("%@ · Muse 网页", claudeName(i))
-        NSApp.activate(ignoringOtherApps: true)
-        wc.showWindow(nil)
-        wc.window?.makeKeyAndOrderFront(nil)
+        wc.focusWebView(reason: "show")
+        wc.reloadIfOutageWhileHidden(outageAt: lastNetworkOutageAt, reason: "show")
+        // dev98: touch after showing, so this window is visible
+        // (not an eviction candidate) when the LRU runs.
+        touchWebLRU(i)
     }
 
     /// Wake one account where it lives: the official app for "app" accounts,
@@ -2477,10 +6940,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     private func openClaudeWebJump(slot i: Int, url: URL) {
         guard let wc = ensureWebWC(i) else { return }
+        noteWebActivity(slot: i, reason: "window-jump")
         wc.window?.title = L("%@ · Muse 网页", claudeName(i))
-        NSApp.activate(ignoringOtherApps: true)
-        wc.showWindow(nil)
-        wc.window?.makeKeyAndOrderFront(nil)
+        wc.focusWebView(reason: "jump")
+        touchWebLRU(i)
         wc.navigate(to: url)
         logLine("Muse jump web slot \(i + 1) \(url.absoluteString)")
     }
@@ -2543,30 +7006,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         muRowViews = []
         for (pos, account) in claudeDisplayOrder().enumerated() {
             if pos > 0 {
-                let sep = separator()
-                muRowsStack.addArrangedSubview(sep)
-                sep.widthAnchor.constraint(equalToConstant: 252).isActive = true
+                // dev83: rows inside the scroll area are 238 wide
+                // (panel content 252 minus a 14pt lane) so the
+                // overlay scroller never covers text while
+                // scrolling.
+                muRowsStack.addArrangedSubview(separator(width: 238))
             }
             let rv = ClaudeRowViews(account: account)
             rv.extra.font = NSFont.systemFont(ofSize: 11.5)
-            rv.extra.lineBreakMode = .byTruncatingTail
+            rv.extra.cell?.wraps = true
+            rv.extra.maximumNumberOfLines = 2
+            rv.extra.lineBreakMode = .byWordWrapping
+            rv.extra.preferredMaxLayoutWidth = 162
             rv.extra.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             rv.openBtn.target = self; rv.openBtn.action = #selector(openClaudeRowClicked(_:))
-            rv.openBtn.bezelStyle = .rounded; rv.openBtn.font = NSFont.systemFont(ofSize: 12)
+            rv.openBtn.bezelStyle = .rounded; rv.openBtn.font = NSFont.systemFont(ofSize: 11.5); rv.openBtn.controlSize = .small
             rv.openBtn.tag = account
             let openRow = NSStackView(views: [rv.extra, flexSpacer(), rv.openBtn])
             openRow.orientation = .horizontal; openRow.spacing = 8; openRow.alignment = .centerY
-            openRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
+            openRow.widthAnchor.constraint(equalToConstant: 238).isActive = true
             rv.linkBox.orientation = .vertical; rv.linkBox.alignment = .leading; rv.linkBox.spacing = 3
-            rv.linkBox.widthAnchor.constraint(equalToConstant: 252).isActive = true
+            rv.linkBox.widthAnchor.constraint(equalToConstant: 238).isActive = true
             muRowsStack.addArrangedSubview(rv.row)
             muRowsStack.addArrangedSubview(openRow)
             muRowsStack.addArrangedSubview(rv.linkBox)
             if account != claudePrimary {
                 rv.primaryBtn.target = self; rv.primaryBtn.action = #selector(setClaudePrimaryClicked(_:))
-                rv.primaryBtn.bezelStyle = .rounded; rv.primaryBtn.font = NSFont.systemFont(ofSize: 12)
+                rv.primaryBtn.bezelStyle = .rounded; rv.primaryBtn.font = NSFont.systemFont(ofSize: 11.5); rv.primaryBtn.controlSize = .small
                 rv.primaryBtn.tag = account
-                muRowsStack.addArrangedSubview(rightRow(rv.primaryBtn))
+                muRowsStack.addArrangedSubview(rightRow(rv.primaryBtn, width: 238))
             }
             muRowViews.append(rv)
         }
@@ -2586,12 +7054,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                              target: self, action: #selector(jumpClaudeLinkClicked(_:)))
             b.isBordered = false
             b.alignment = .left
-            b.font = NSFont.systemFont(ofSize: 12)
+            b.font = NSFont.systemFont(ofSize: 11.5)
             b.contentTintColor = .controlAccentColor
             b.cell?.lineBreakMode = .byTruncatingTail
             b.tag = slot * 1000 + idx
             b.translatesAutoresizingMaskIntoConstraints = false
-            b.widthAnchor.constraint(lessThanOrEqualToConstant: 252).isActive = true
+            b.widthAnchor.constraint(lessThanOrEqualToConstant: 238).isActive = true
             box.addArrangedSubview(b)
         }
         let mg = NSButton(title: L("管理…"), target: self, action: #selector(manageClaudeLinksClicked(_:)))
@@ -2616,7 +7084,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         mgRow.addArrangedSubview(flexSpacer())
         mgRow.addArrangedSubview(mg)
         mgRow.translatesAutoresizingMaskIntoConstraints = false
-        mgRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
+        mgRow.widthAnchor.constraint(equalToConstant: 238).isActive = true
         box.addArrangedSubview(mgRow)
     }
 
@@ -2650,7 +7118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     }
 
     private func claudeName(_ i: Int) -> String {
-        claudeCustomName(i) ?? L("账号 %d", i + 1)
+        claudeAccountDisplayName(i)
     }
 
     private func claudeCustomName(_ i: Int) -> String? {
@@ -2666,6 +7134,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     /// shrinks or hides the system item to make room for other
     /// apps' icons; if space runs out, macOS parks what it parks.
     private var barSelfPriority: Bool { UserDefaults.standard.bool(forKey: "qm_bar_self_priority") }
+    private var showClaudeIcon: Bool { UserDefaults.standard.object(forKey: "qm_show_claude_icon") as? Bool ?? true }
+    private var showCodexIcon: Bool { UserDefaults.standard.object(forKey: "qm_show_codex_icon") as? Bool ?? true }
+
+    /// dev89: user icon switches. Hiding closes that ring's
+    /// panel first; the visibility re-assert and the rung
+    /// ladder both respect the hidden state (a system-evicted
+    /// item keeps isVisible=true, a user-hidden one reads
+    /// false, so the two never get confused).
+    private func applyIconVisibility() {
+        if !showClaudeIcon && claudePopover.isShown { claudePopover.performClose(nil) }
+        if !showCodexIcon && codexPopover.isShown { codexPopover.performClose(nil) }
+        claudeItem?.isVisible = showClaudeIcon
+        codexItem?.isVisible = showCodexIcon
+        logLine("icon visibility applied: claude=\(showClaudeIcon) codex=\(showCodexIcon)")
+    }
 
     /// Adaptive bar rungs (after Glancebar's "never evicted" design):
     /// 0 = full titles with countdowns, 1 = percentages/pool only,
@@ -2698,10 +7181,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var todayStat = DayStat()
     private var weekStat = DayStat()
     private var statsUpdated: Date?
+    private var lastDailyUsageSync: [String: Date] = [:]
 
     private var lastCodexFetch = Date.distantPast
     private var lastCreditsFetch = Date.distantPast
     private var lastClaudeFetch: [Date] = []
+    /// dev102: last fetch that saw consumption move; drives the
+    /// active 60s fetch lane (idle stays 30 min).
+    private var lastClaudeDeltaAt = Date.distantPast
+    private var claudeFastLane = false
     private var lastStatsFetch = Date.distantPast
     private var codexFetching = false
     private var creditsFetching = false
@@ -2709,6 +7197,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var statsFetching = false
 
     private var cookieWC: CookieWindowController?
+    // dev90 deep-link + usage-refresh coordination state.
+    private var didFinishLaunchingFlag = false
+    private var pendingSettingsPage: Int?
+    private var usageRefreshInFlight = false
+    private var usageRefreshCompletions: [(String?) -> Void] = []
+    private var codexFetchWaiters: [(String?) -> Void] = []
+    private var creditsFetchWaiters: [(String?) -> Void] = []
+    private var statsFetchWaiters: [(String?) -> Void] = []
+    private var claudeFetchWaiters: [Int: [(String?) -> Void]] = [:]
+    // dev99: pending debounced auto-refresh after a harvest
+    // saw the session change (re-login). One-shot work items,
+    // nothing resident.
+    private var autoRefreshWork: [Int: DispatchWorkItem] = [:]
+
+    // Session-expiry experiment + reminder state. Slots 4/5
+    // (indices 3/4) ping /api/session each fetch cycle; slot 3
+    // (index 2) is the untouched control. Reminders for the
+    // three experiment slots are suppressed until the
+    // 2026-12-15 ping readout so a reminder click cannot renew
+    // or re-login a session mid-experiment. The dev93 staged
+    // renewal probe is one-shot and manual (deep link), slots
+    // 1/2 only, and owns its hidden web view only while running.
+    private var cookieIntegrityHarvestProbed = Set<Int>()
+    private var lastSessionPing: [Int: Date] = [:]
+    private var sessionPingInFlight = Set<Int>()
+    private var signedOutSlots = Set<Int>()
+    /// dev113: rotation merged into the mirror while the window
+    /// store was cold/unreadable. The next harvest must seed the
+    /// store from it instead of overwriting the mirror back with
+    /// the store's superseded cookie (unless the user opened the
+    /// window meanwhile, which makes the store authoritative).
+    private var pendingStoreSeed: [Int: (cookies: [HTTPCookie], at: Date)] = [:]
+    private var expiryDeferralLogged = Set<String>()
+    private var renewalProbe: RenewalProbeController?
+    private var pendingRenewalProbeSlot: Int?
 
     // Notification + prediction state
     private var prevUsed: [String: Double] = [:]
@@ -2736,18 +7259,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private let pingTarget = TipTextField.makeLabel("")
     private let pingStatus = TipTextField.makeLabel(L("尚未发送"))
     private let pingHistory = TipTextField.makeLabel("")
-    private let cxLangPop = NSPopUpButton()
-    private let muLangPop = NSPopUpButton()
-    private let pingAuto = NSSwitch()
-    private let pingAutoWeekly = NSSwitch()
-    private let pingModeSeg = NSSegmentedControl()
-    private let pingPlanHourPop = NSPopUpButton()
-    private let pingPlanWinPop = NSPopUpButton()
-    private let pingPlanRow = NSStackView()
-    private let pingPlanTotal = NSTextField(labelWithString: "")
-    private let digestHead = NSTextField(labelWithString: L("每日小结"))
-    private let digestSwitch = NSSwitch()
-    private let digestHourPop = NSPopUpButton()
+    // dev87: the panels' settings controls (ping auto/mode/plan,
+    // digest switch/hour/history, language, Muse auto-switch)
+    // moved to the settings window's general page. Panels hold
+    // status + frequent actions only; the digest is a Muse+Codex
+    // summary and no longer lives in the Codex panel.
     private var lastWeeklyBoundary: Date?
     private var pingPickerWC: PingThreadPickerController?
     private var lastSessionBoundary: Date?
@@ -2760,7 +7276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     /// displayed primary-first; each bundle knows its account index.
     private final class ClaudeRowViews {
         let account: Int
-        let row = BarRow()
+        let row = BarRow(width: 238)
         let extra = TipTextField.makeLabel("")
         let openBtn = NSButton(title: "", target: nil, action: nil)
         let primaryBtn = NSButton(title: "", target: nil, action: nil)
@@ -2775,8 +7291,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     /// Scroll container for the account list in the Muse panel
     /// (dev52): with five accounts the bare stack outgrew the
     /// screen and the popover's bottom rows were unreachable.
-    /// Only the account list scrolls; the title, auto-switch row,
-    /// language row and buttons stay fixed outside it.
+    /// Only the account list scrolls; the title and buttons
+    /// stay fixed outside it.
     private let muScrollView = NSScrollView()
     private var muScrollHeight: NSLayoutConstraint?
     /// The height the scroll area is currently allowed: the full
@@ -2789,8 +7305,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var claudeLinkEditorWC: ClaudeLinkEditorController?
     private let muUpdated = TipTextField.makeLabel("")
     private var webWCs: [Int: ClaudeWebWindowController] = [:]
+    /// dev103: last time a Muse fetch failed with no HTTP
+    /// response at all (network outage). Resident web windows
+    /// hidden across it reload on next show.
+    private var lastNetworkOutageAt: Date?
     private var webStamps: [Int: String] = [:]
-    private let muAutoSwitch = NSSwitch()
+    /// dev95 keep-alive LRU: most-recently-used slots last.
+    /// At most 5 account windows stay resident (dev108, 用户 2026-12-22: all five accounts keep alive) (visible or
+    /// hidden); the least recent hidden one is truly released.
+    private var webLRU: [Int] = []
+    private var webKeepAlive: Bool {
+        // dev109: default off (用户 2026-12-22: close = release,
+        // reopen reloads). Cap of 5 still applies when turned on.
+        UserDefaults.standard.object(forKey: "qm_web_keepalive") as? Bool ?? false
+    }
+    private func touchWebLRU(_ i: Int) {
+        webLRU.removeAll { $0 == i }
+        webLRU.append(i)
+        evictWebWindowsIfNeeded(protecting: i)
+    }
+    private func evictWebWindowsIfNeeded(protecting protected: Int? = nil) {
+        guard webKeepAlive else { return }
+        while webWCs.count > 5 {
+            // Only a hidden window may be evicted; never yank a
+            // window the user is looking at. dev98: never the slot
+            // just touched either — a window being opened is still
+            // hidden at touch time, and when every other resident
+            // window was visible it was the only hidden candidate
+            // and evicted itself, leaving a blank window that
+            // never loaded (slot 5, 2026-12-15). The cap is soft
+            // by one until the next touch picks a real victim.
+            guard let victim = webLRU.first(where: {
+                $0 != protected && webWCs[$0]?.isKeptHidden == true
+            }) else { return }
+            logLine("Muse webview slot \(victim + 1) LRU evicted (resident=\(webWCs.count))")
+            releaseWebWindow(victim)
+        }
+    }
+    private func releaseWebWindow(_ i: Int) {
+        guard let wc = webWCs[i] else { return }
+        wc.forceRelease = true
+        webWCs[i] = nil
+        webStamps[i] = nil
+        webLRU.removeAll { $0 == i }
+        wc.close()
+        updateActivationPolicyForWebWindows()
+    }
+
+    /// dev96: hold .regular activation policy exactly while an
+    /// account web window (or its auth popup) is on screen, so
+    /// activation is honoured and the first click lands in the
+    /// page; drop back to .accessory (no Dock icon) when the
+    /// last one hides, closes, or miniaturizes. Showing a
+    /// window switches up inside focusWebView before activate;
+    /// this funnel only ever switches down (and logs it), so a
+    /// stale callback can never strand the app in .regular.
+    private func updateActivationPolicyForWebWindows() {
+        // dev101: no-op — dev96 policy switching reverted; the
+        // app stays in menu-bar accessory mode at all times.
+    }
     private let claudeHover = HoverTracker()
     private var claudeHovering = false
     private lazy var codexAppIcon = appIconImage(bundleIds: ["com.openai.chatgpt", "com.openai.codex"], fallbackSymbol: "terminal")
@@ -2830,10 +7403,149 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         NSApp.mainMenu = main
     }
 
+    /// Deep links (dev90): quotameter://general|usage|digest|accounts,
+    /// plus the dev93 one-shot staged renewal probe:
+    /// quotameter://session-renewal-probe?slot=2 (slots 1/2 only;
+    /// experiment slots 3/4/5 are refused).
+    /// The widget's whole-surface link lands on usage; account
+    /// rows land on accounts. If LaunchServices delivers the URL
+    /// before launch finishes, the page is parked and opened at
+    /// the end of applicationDidFinishLaunching, so a cold start
+    /// still lands on the requested page.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls { handleDeepLink(url) }
+    }
+
+    private func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "quotameter" else {
+            logLine("deep link ignored: \(url.absoluteString)")
+            return
+        }
+        let route = (url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+            .lowercased()
+        if route == "session-renewal-probe" {
+            let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "slot" }?.value
+            let slot1Based = Int(q ?? "") ?? 2
+            guard slot1Based == 1 || slot1Based == 2 else {
+                logLine("deep link renewal probe refused slot=\(slot1Based) (experiment slots untouched)")
+                return
+            }
+            if didFinishLaunchingFlag {
+                runRenewalProbe(slot: slot1Based - 1)
+            } else {
+                pendingRenewalProbeSlot = slot1Based - 1
+                logLine("deep link renewal probe parked slot=\(slot1Based)")
+            }
+            return
+        }
+        let page: Int?
+        switch route {
+        case "general", "settings": page = 0
+        case "usage": page = 1
+        case "digest": page = 2
+        case "accounts", "account": page = 3
+        default: page = nil
+        }
+        guard let page else {
+            logLine("deep link unknown route: \(url.absoluteString)")
+            return
+        }
+        routeSettings(page: page, source: "deep-link:\(route)")
+    }
+
+    /// One routing funnel for settings-window destinations:
+    /// widget deep links and digest-notification clicks both land
+    /// here (dev90), instead of each open-coding its own jump.
+    private func routeSettings(page: Int, source: String) {
+        logLine("route settings page=\(page) source=\(source) launched=\(didFinishLaunchingFlag)")
+        guard didFinishLaunchingFlag else {
+            pendingSettingsPage = page
+            return
+        }
+        openCookieWindow(page: page)
+    }
+
+    /// dev93 staged renewal probe entry: one shot at a time,
+    /// slots 1/2 only (3 control, 4/5 ping stay untouched).
+    private func runRenewalProbe(slot i: Int) {
+        guard i == 0 || i == 1, claudeAccounts().indices.contains(i),
+              claudeClients.indices.contains(i) else {
+            logLine("probe renewal refused slot=\(i + 1)")
+            return
+        }
+        guard renewalProbe == nil else {
+            logLine("probe renewal already running, ignored slot=\(i + 1)")
+            return
+        }
+        let probe = RenewalProbeController(
+            slot: i,
+            storeID: claudeAccounts()[i].storeID,
+            client: claudeClients[i],
+            harvest: { [weak self] done in
+                guard let self else { done(false); return }
+                self.harvestWebCookie(slot: i, done: done)
+            },
+            done: { [weak self] in self?.renewalProbe = nil })
+        renewalProbe = probe
+        probe.start()
+    }
+
+    private func registerWidgetRefreshObserver() {
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(widgetRefreshSignalReceived),
+            name: qmWidgetRefreshSignal, object: nil)
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), nil,
+            qmWidgetRefreshDarwinCallback,
+            qmWidgetRefreshDarwinName as CFString, nil,
+            .deliverImmediately)
+        logLine("widget refresh observer on")
+    }
+
+    @objc private func widgetRefreshSignalReceived() {
+        consumeWidgetRefreshRequest(launch: false)
+    }
+
+    /// Consume the App Group marker the widget intent wrote.
+    /// A signal with no marker still refreshes (the marker write
+    /// is the part that can fail); a stale marker found at launch
+    /// is dropped rather than replayed hours later.
+    private func consumeWidgetRefreshRequest(launch: Bool) {
+        guard let req = QMWidgetRefreshRequest.load() else {
+            if !launch {
+                logLine("widget refresh signal (no marker)")
+                refreshUsage(source: "widget")
+            }
+            return
+        }
+        QMWidgetRefreshRequest.clear()
+        let age = Date().timeIntervalSince1970 - req.requestedAt
+        logLine("widget refresh requested source=\(req.source) age=\(String(format: "%.1f", age))s launch=\(launch)")
+        guard age >= -60, age <= 600 else {
+            logLine("widget refresh request stale, ignored")
+            return
+        }
+        refreshUsage(source: "widget")
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // dev109 one-time: 用户 chose close = release (2026-12-22).
+        // Force the existing keep-alive pref off once; later manual
+        // opt-in in settings is respected. Hidden windows from the
+        // previous run died with the old process; any window closed
+        // from now on releases instead of hiding.
+        if !UserDefaults.standard.bool(forKey: "qm_web_keepalive_off_v109") {
+            UserDefaults.standard.set(false, forKey: "qm_web_keepalive")
+            UserDefaults.standard.set(true, forKey: "qm_web_keepalive_off_v109")
+            logLine("web keep-alive forced off (dev109 migration)")
+        }
+        registerWidgetRefreshObserver()
         rotateLogIfNeeded()
         installMainMenu()
         rebuildClaudeClients()
+        seedSessionActivityBaselines()
+        probeCookieIntegrityAtLaunch()
         ChromeImport.runSelfTestIfNeeded()
         let center = UNUserNotificationCenter.current()
         center.delegate = self
@@ -2888,6 +7600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             b.target = self
             b.toolTip = L("系统资源占用（内存 / 能耗 Top 5）")
         }
+        applyIconVisibility()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self = self else { return }
             for item in [self.claudeItem, self.codexItem, self.sysItem] {
@@ -2897,13 +7610,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             }
         }
         buildPanels()
+        let backfill = backfillDailyUsageFromDigest()
+        logLine("daily usage backfill: digestDays=\(backfill.digestDays) filledDays=\(backfill.filledDays) full=\(backfill.fullLines) costOnly=\(backfill.costOnlyLines) skipped=\(backfill.skippedLines) codex=\(backfill.codexLines)")
         schedulerTick()
         let t = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.schedulerTick() }
         t.tolerance = 5
+        didFinishLaunchingFlag = true
+        if let page = pendingSettingsPage {
+            pendingSettingsPage = nil
+            routeSettings(page: page, source: "cold-start")
+        }
+        if let slot = pendingRenewalProbeSlot {
+            pendingRenewalProbeSlot = nil
+            runRenewalProbe(slot: slot)
+        }
+        consumeWidgetRefreshRequest(launch: true)
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .sound])
+        // .list keeps the notification in Notification Center so it
+        // stays expandable/clickable after the banner passes.
+        completionHandler([.banner, .list, .sound])
+    }
+
+    /// Clicking a notification opens the matching surface:
+    /// the digest (a Muse+Codex summary) lands on the settings
+    /// window's 每日小结 page (dev87); Muse notices on the Muse
+    /// panel, Codex notices on the Codex panel.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        let id = response.notification.request.identifier
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            logLine("notification clicked: \(id)")
+            // Routing matrix (dev87, session rows dev92):
+            //   digest-<day> / digest-test-<ts>
+            //       -> settings window, 每日小结 page
+            //   claude-session-expiring-N-<cycle> /
+            //   claude-session-expired-N-<cycle>
+            //       -> account N's web window (login page)
+            //   claude-autoswitch-<ts>, reset-/low-claude-weekly-N
+            //       -> Muse panel
+            //   download-<uuid> (from a Muse web window)
+            //       -> Muse panel
+            //   reset-/low-codex-*, credit-*, ping-ok/fail-*
+            //       -> Codex panel
+            if id.hasPrefix("claude-session-") {
+                let parts = id.split(separator: "-")
+                if parts.count >= 4, let n = Int(parts[3]),
+                   claudeAccounts().indices.contains(n - 1) {
+                    self.showWebWindow(n - 1)
+                } else {
+                    self.openClaudePanel()
+                }
+            } else if id.hasPrefix("digest-") {
+                self.routeSettings(page: 2, source: "notification")
+            } else if id.contains("claude") || id.hasPrefix("download-") {
+                self.openClaudePanel()
+            } else {
+                self.openCodexPanel()
+            }
+        }
+        completionHandler()
+    }
+
+    /// Same show path as the status-item toggles, minus the
+    /// close-if-shown half (notification clicks always open).
+    private func openCodexPanel() {
+        if !showCodexIcon { openCookieWindow(); return }
+        if codexPopover.isShown { return }
+        claudePopover.performClose(nil)
+        sysPopover.performClose(nil)
+        updateCodexUI()
+        rebuildShortcutMenu()
+        if let b = codexItem.button {
+            codexPopover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self = self else { return }
+                self.syncPanelSize(self.codexPopover)
+            }
+            armOutsideClickWatch()
+        }
+    }
+
+    private func openClaudePanel() {
+        if !showClaudeIcon { openCookieWindow(); return }
+        if claudePopover.isShown { return }
+        codexPopover.performClose(nil)
+        sysPopover.performClose(nil)
+        updateClaudeUI()
+        if let b = claudeItem.button {
+            claudePopover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self = self else { return }
+                self.syncPanelSize(self.claudePopover)
+            }
+            armOutsideClickWatch()
+        }
     }
 
     /// Fit a status item to the longest of the titles it can show
@@ -3080,8 +7882,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     }
 
     private func reassertItemVisibility() {
-        for item in [codexItem, claudeItem] {
-            if let item, !item.isVisible {
+        for (item, shown) in [(codexItem, showCodexIcon), (claudeItem, showClaudeIcon)] {
+            if let item, shown, !item.isVisible {
                 item.isVisible = true
                 logLine("item visibility re-asserted: \(item.autosaveName)")
             }
@@ -3134,7 +7936,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             notchScreenFrame = ns.frame
         }
         for item in [claudeItem, codexItem, sysItem] {
-            guard let item, let win = item.button?.window, let screen = win.screen else { continue }
+            guard let item, item.isVisible, let win = item.button?.window, let screen = win.screen else { continue }
             let f = win.frame
             if f.minX < screen.frame.minX - 2 { evicted = true }
             if let nr = notchRect, let nsf = notchScreenFrame {
@@ -3272,6 +8074,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         return item
     }
 
+    /// dev87: every panel footer carries a gear into the
+    /// settings window — panels hold status + frequent actions
+    /// only, all settings live in the window.
+    private func makePanelGearButton() -> NSButton {
+        let img = NSImage(systemSymbolName: "gearshape", accessibilityDescription: L("设置"))
+        let b = NSButton(image: img ?? NSImage(), target: self, action: #selector(openSettingsFromPanel))
+        b.bezelStyle = .rounded
+        b.font = NSFont.systemFont(ofSize: 11.5)
+        b.controlSize = .small
+        b.toolTip = L("设置")
+        return b
+    }
+
+    @objc private func openSettingsFromPanel() {
+        openCookieWindow()
+    }
+
     private func panel(title: String, rows: [NSView], buttons: [NSButton], footer: NSTextField? = nil) -> NSViewController {
         let vc = NSViewController()
         let view = NSView()
@@ -3289,7 +8108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let btnRow = NSStackView(views: btnViews)
         btnRow.orientation = .horizontal; btnRow.spacing = 8; btnRow.alignment = .centerY
         btnRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
-        for b in buttons { b.font = NSFont.systemFont(ofSize: 11.5) }
+        for b in buttons { b.font = NSFont.systemFont(ofSize: 11.5); b.controlSize = .small }
         let all: [NSView] = [titleLabel] + rows + [btnRow]
         let stack = NSStackView(views: all)
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 7
@@ -3314,21 +8133,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         return l
     }
 
-    private func separator() -> NSBox {
+    private func separator(width: CGFloat = 252) -> NSBox {
         let b = NSBox(); b.boxType = .separator
         b.translatesAutoresizingMaskIntoConstraints = false
-        b.widthAnchor.constraint(equalToConstant: 252).isActive = true
+        b.widthAnchor.constraint(equalToConstant: width).isActive = true
         return b
     }
 
     /// A row that right-aligns a quiet action control.
-    private func rightRow(_ v: NSView) -> NSStackView {
+    private func rightRow(_ v: NSView, width: CGFloat = 252) -> NSStackView {
         let sp = NSView()
         sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
         sp.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let s = NSStackView(views: [sp, v])
         s.orientation = .horizontal; s.spacing = 8
-        s.widthAnchor.constraint(equalToConstant: 252).isActive = true
+        s.widthAnchor.constraint(equalToConstant: width).isActive = true
         return s
     }
 
@@ -3384,7 +8203,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             // Measure the text at the width it will really get; a wrapping
             // field's fittingSize at frame width 0 wraps into dozens of
             // lines and explodes the total.
-            let w = tf.frame.width > 1 ? tf.frame.width : 252
+            let w = tf.preferredMaxLayoutWidth > 0 ? tf.preferredMaxLayoutWidth
+                : (tf.frame.width > 1 ? tf.frame.width : 252)
             if let sz = tf.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: w, height: CGFloat.greatestFiniteMagnitude)) {
                 return sz.height
             }
@@ -3438,94 +8258,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         pingTarget.font = NSFont.systemFont(ofSize: 11.5)
         pingTarget.lineBreakMode = .byTruncatingTail
         pingTarget.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        pingStatus.lineBreakMode = .byTruncatingTail
+        pingStatus.cell?.wraps = true
+        pingStatus.maximumNumberOfLines = 2
+        pingStatus.lineBreakMode = .byWordWrapping
+        pingStatus.preferredMaxLayoutWidth = 152
         pingStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         pingStatus.font = NSFont.systemFont(ofSize: 10.5); pingStatus.textColor = .secondaryLabelColor
         pingHistory.font = NSFont.systemFont(ofSize: 10.5); pingHistory.textColor = .secondaryLabelColor
+        pingHistory.cell?.wraps = true
         pingHistory.maximumNumberOfLines = 6
         pingHistory.lineBreakMode = .byWordWrapping
+        pingHistory.preferredMaxLayoutWidth = 252
         let pingSelect = NSButton(title: L("选择对话…"), target: self, action: #selector(openPingPicker))
         pingSelect.bezelStyle = .rounded
+        pingSelect.font = NSFont.systemFont(ofSize: 11.5); pingSelect.controlSize = .small
         let pingSend = NSButton(title: L("立即发送你好"), target: self, action: #selector(pingNow))
         pingSend.bezelStyle = .rounded
+        pingSend.font = NSFont.systemFont(ofSize: 11.5); pingSend.controlSize = .small
         let pingTargetRow = NSStackView(views: [pingTarget, flexSpacer(), pingSelect])
         pingTargetRow.orientation = .horizontal; pingTargetRow.spacing = 8; pingTargetRow.alignment = .centerY
         pingTargetRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
         let pingStatusRow = NSStackView(views: [pingStatus, flexSpacer(), pingSend])
         pingStatusRow.orientation = .horizontal; pingStatusRow.spacing = 8; pingStatusRow.alignment = .centerY
         pingStatusRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
-        pingAuto.target = self; pingAuto.action = #selector(pingAutoChanged)
-        let pingAutoLabel = NSTextField(labelWithString: L("自动发送"))
-        pingAutoLabel.font = NSFont.systemFont(ofSize: 11.5)
-        pingAutoWeekly.target = self; pingAutoWeekly.action = #selector(pingAutoWeeklyChanged)
-        let pingWeeklyLabel = NSTextField(labelWithString: L("周也自动"))
-        pingWeeklyLabel.font = NSFont.systemFont(ofSize: 11.5)
-        let pingAutoRow = NSStackView(views: [pingAuto, pingAutoLabel, pingAutoWeekly, pingWeeklyLabel])
-        pingAutoRow.orientation = .horizontal; pingAutoRow.spacing = 6; pingAutoRow.alignment = .centerY
-        pingModeSeg.trackingMode = .selectOne
-        pingModeSeg.segmentStyle = .rounded
-        pingModeSeg.segmentCount = 2
-        pingModeSeg.setLabel(L("即时"), forSegment: 0)
-        pingModeSeg.setLabel(L("计划"), forSegment: 1)
-        pingModeSeg.setWidth(64, forSegment: 0)
-        pingModeSeg.setWidth(64, forSegment: 1)
-        pingModeSeg.selectedSegment = UserDefaults.standard.bool(forKey: "qm_ping_planned") ? 1 : 0
-        pingModeSeg.target = self; pingModeSeg.action = #selector(pingModeChanged)
-        let pingModeLabel = NSTextField(labelWithString: L("模式"))
-        pingModeLabel.font = NSFont.systemFont(ofSize: 11.5)
-        pingPlanTotal.font = NSFont.systemFont(ofSize: 11.5)
-        pingPlanTotal.textColor = .secondaryLabelColor
-        let pingModeRow = NSStackView(views: [pingModeLabel, pingModeSeg, flexSpacer(), pingPlanTotal])
-        pingModeRow.orientation = .horizontal; pingModeRow.spacing = 8; pingModeRow.alignment = .centerY
-        pingModeRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
-        for h in 0...23 {
-            let item = NSMenuItem(title: "\(h):00", action: nil, keyEquivalent: "")
-            item.tag = h
-            pingPlanHourPop.menu?.addItem(item)
-        }
-        pingPlanHourPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_ping_plan_start") as? Int ?? 9)
-        pingPlanHourPop.target = self; pingPlanHourPop.action = #selector(pingPlanChanged)
-        for n in 1...4 {
-            let item = NSMenuItem(title: "\(n)", action: nil, keyEquivalent: "")
-            item.tag = n
-            pingPlanWinPop.menu?.addItem(item)
-        }
-        pingPlanWinPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_ping_plan_windows") as? Int ?? 2)
-        pingPlanWinPop.target = self; pingPlanWinPop.action = #selector(pingPlanChanged)
-        let planStartLabel = NSTextField(labelWithString: L("开始"))
-        planStartLabel.font = NSFont.systemFont(ofSize: 11.5)
-        planStartLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let planWinLabel = NSTextField(labelWithString: L("窗口"))
-        planWinLabel.font = NSFont.systemFont(ofSize: 11.5)
-        planWinLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        pingPlanRow.orientation = .horizontal; pingPlanRow.spacing = 6; pingPlanRow.alignment = .centerY
-        pingPlanRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
-        for v in [planStartLabel, pingPlanHourPop, planWinLabel, pingPlanWinPop] as [NSView] {
-            pingPlanRow.addArrangedSubview(v)
-        }
-        applyPlanUI()
-        digestHead.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        digestHead.textColor = .secondaryLabelColor
-        digestSwitch.target = self; digestSwitch.action = #selector(digestSwitchChanged)
-        for (t, h) in [("8:00", 8), ("9:00", 9), ("20:00", 20), ("21:00", 21), ("22:00", 22), ("23:00", 23)] {
-            let item = NSMenuItem(title: t, action: nil, keyEquivalent: "")
-            item.tag = h
-            digestHourPop.menu?.addItem(item)
-        }
-        digestHourPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_digest_hour") as? Int ?? 22)
-        digestHourPop.target = self; digestHourPop.action = #selector(digestHourChanged)
-        let digestLabel = NSTextField(labelWithString: L("每日小结"))
-        digestLabel.font = NSFont.systemFont(ofSize: 11.5)
-        let digestRow = NSStackView(views: [digestSwitch, digestLabel, digestHourPop])
-        digestRow.orientation = .horizontal; digestRow.spacing = 8; digestRow.alignment = .centerY
         pingToggle.bezelStyle = .rounded
-        pingToggle.font = NSFont.systemFont(ofSize: 11.5)
+        pingToggle.font = NSFont.systemFont(ofSize: 11.5); pingToggle.controlSize = .small
         pingToggle.alignment = .left
         pingToggle.widthAnchor.constraint(equalToConstant: 252).isActive = true
         pingToggle.target = self; pingToggle.action = #selector(togglePingSection)
         pingBox.orientation = .vertical; pingBox.alignment = .leading; pingBox.spacing = 6
         pingBox.widthAnchor.constraint(equalToConstant: 252).isActive = true
-        for v in [pingTargetRow, pingStatusRow, pingAutoRow, pingModeRow, pingPlanRow, pingHistory] {
+        for v in [pingTargetRow, pingStatusRow, pingHistory] {
             pingBox.addArrangedSubview(v)
         }
         applyPingSection()
@@ -3535,7 +8298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         cxQuit.bezelStyle = .rounded
         cxShortcutPop.pullsDown = true
         cxShortcutPop.bezelStyle = .rounded
-        cxShortcutPop.font = NSFont.systemFont(ofSize: 12)
+        cxShortcutPop.font = NSFont.systemFont(ofSize: 11.5); cxShortcutPop.controlSize = .small
         cxShortcutPop.translatesAutoresizingMaskIntoConstraints = false
         cxShortcutPop.widthAnchor.constraint(equalToConstant: 252).isActive = true
         rebuildShortcutMenu()
@@ -3543,15 +8306,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             title: L("Codex 额度"),
             rows: [cxSessionRow, cxBurn, cxWeeklyRow, cxWeekBurn, cxCredits, separator(), cxToday, cxWeek,
                    separator(), pingToggle, pingBox,
-                   separator(), digestRow,
-                   separator(), cxShortcutPop, separator(), makeLangRow(cxLangPop)],
-            buttons: [cxRefresh, cxQuit], footer: cxUpdated)
+                   separator(), cxShortcutPop],
+            buttons: [cxRefresh, makePanelGearButton(), cxQuit], footer: cxUpdated)
         codexPanelStack = codexPopover.contentViewController?.view.subviews.first as? NSStackView
         codexPopover.behavior = .transient
 
         muRowsStack.orientation = .vertical
         muRowsStack.alignment = .leading
-        muRowsStack.spacing = 5
+        muRowsStack.spacing = 6
         muScrollView.documentView = muRowsStack
         muScrollView.drawsBackground = false
         muScrollView.borderType = .noBorder
@@ -3568,29 +8330,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             muRowsStack.topAnchor.constraint(equalTo: muScrollView.contentView.topAnchor),
         ])
         rebuildClaudeRows()
-        muAutoSwitch.target = self; muAutoSwitch.action = #selector(claudeAutoSwitchChanged)
-        let muAutoLabel = NSTextField(labelWithString: L("主账号剩余低于 15% 时自动切换"))
-        muAutoLabel.font = NSFont.systemFont(ofSize: 11.5)
-        muAutoLabel.cell?.wraps = true
-        muAutoLabel.maximumNumberOfLines = 2
-        muAutoLabel.lineBreakMode = .byWordWrapping
-        muAutoLabel.preferredMaxLayoutWidth = 208
-        muAutoLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let muAutoRow = NSStackView(views: [muAutoSwitch, muAutoLabel])
-        muAutoRow.orientation = .horizontal; muAutoRow.spacing = 8; muAutoRow.alignment = .centerY
         muUpdated.font = NSFont.systemFont(ofSize: 10.5); muUpdated.textColor = .secondaryLabelColor
         muUpdated.lineBreakMode = .byTruncatingTail
         muUpdated.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let muRefresh = NSButton(title: L("刷新"), target: self, action: #selector(refreshClaudeNow))
         muRefresh.bezelStyle = .rounded
-        let muCookie = NSButton(title: L("设置…"), target: self, action: #selector(openCookieWindow))
-        muCookie.bezelStyle = .rounded
         let muQuit = NSButton(title: L("退出"), target: self, action: #selector(quitApp))
         muQuit.bezelStyle = .rounded
         claudePopover.contentViewController = panel(
             title: L("Muse 每周额度"),
-            rows: [muScrollView, separator(), muAutoRow, separator(), makeLangRow(muLangPop)],
-            buttons: [muRefresh, muCookie, muQuit], footer: muUpdated)
+            rows: [muScrollView],
+            buttons: [muRefresh, makePanelGearButton(), muQuit], footer: muUpdated)
         claudePanelStack = claudePopover.contentViewController?.view.subviews.first as? NSStackView
         claudePopover.behavior = .transient
 
@@ -3631,7 +8381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             let kc = spark.widthAnchor.constraint(equalToConstant: 252); kc.isActive = true; sysColW.append(kc)
             spark.heightAnchor.constraint(equalToConstant: 34).isActive = true
             let capLabel = NSTextField(labelWithString: cap)
-            capLabel.font = NSFont.systemFont(ofSize: 10)
+            capLabel.font = NSFont.systemFont(ofSize: 10.5)
             capLabel.textColor = .secondaryLabelColor
             let c = NSStackView(views: [capLabel, spark])
             c.orientation = .vertical; c.alignment = .leading; c.spacing = 3
@@ -3674,10 +8424,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         sysRefresh.bezelStyle = .rounded
         let sysQuit = NSButton(title: L("退出"), target: self, action: #selector(quitApp))
         sysQuit.bezelStyle = .rounded
-        for b in [sysRefresh, sysQuit] { b.font = NSFont.systemFont(ofSize: 11.5) }
-        let sysBtnRow = NSStackView(views: [sysSelf, flexSpacer(), sysRefresh, sysQuit])
+        for b in [sysRefresh, sysQuit] { b.font = NSFont.systemFont(ofSize: 11.5); b.controlSize = .small }
+        let sysBtnRow = NSStackView(views: [sysSelf, flexSpacer(), makePanelGearButton(), sysRefresh, sysQuit])
         sysBtnRow.orientation = .horizontal; sysBtnRow.spacing = 8; sysBtnRow.alignment = .centerY
-        let cc4 = sysBtnRow.widthAnchor.constraint(equalToConstant: 776); cc4.isActive = true; sysInnerW.append(cc4)
+        // Narrower than the other bands so the resize grip in the
+        // bottom-right corner never overlaps the quit button.
+        let cc4 = sysBtnRow.widthAnchor.constraint(equalToConstant: 750); cc4.isActive = true; sysBtnRowW = cc4
         let sysTitle = NSTextField(labelWithString: L("系统资源"))
         sysTitle.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
         sysPinBtn.target = self; sysPinBtn.action = #selector(toggleSysPin)
@@ -3718,7 +8470,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let headRow = NSStackView(views: [gpuGroup, batGroup, powGroup])
         headRow.orientation = .horizontal; headRow.alignment = .centerY; headRow.spacing = 10
         let hw = headRow.widthAnchor.constraint(equalToConstant: 776); hw.isActive = true; sysInnerW.append(hw)
-        let sysStack = NSStackView(views: [sysHeadRow, headRow, cols, sysSep, sparksRow, netBand, sysBtnRow])
+        // dev79: external-drive band under the network band — a
+        // section head over one lamp chip per volume seen this
+        // session. Chips are rebuilt by rebuildExtDrives() whenever
+        // DiskArbitration reports a change; no polling anywhere.
+        extDriveBox.orientation = .horizontal; extDriveBox.alignment = .centerY; extDriveBox.spacing = 14
+        let extBand = NSStackView(views: [sectionHead(L("外接盘")), extDriveBox])
+        extBand.orientation = .vertical; extBand.alignment = .leading; extBand.spacing = 3
+        let ec1 = extBand.widthAnchor.constraint(equalToConstant: 776); ec1.isActive = true; sysInnerW.append(ec1)
+        rebuildExtDrives()
+        let sysStack = NSStackView(views: [sysHeadRow, headRow, cols, sysSep, sparksRow, netBand, extBand, sysBtnRow])
         sysStack.orientation = .vertical; sysStack.alignment = .leading; sysStack.spacing = 7
         sysStack.translatesAutoresizingMaskIntoConstraints = false
         let sysView = NSView()
@@ -3759,6 +8520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         sysPanelStack = sysStack
         applySysPin()
         applySysWidth(sysPanelWidth, persist: false)
+        startExtDriveMonitor()
         logLine("sys chip [\(chipBrand())] designMaxW=\(sysDesignMaxW)")
     }
 
@@ -3790,6 +8552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         sysPanelWidth = min(max(w, 600), 900)
         let inner = sysPanelWidth - 22
         for c in sysInnerW { c.constant = inner }
+        sysBtnRowW?.constant = inner - 26
         for c in sysColW { c.constant = sysColWidth() }
         for c in sysNetW { c.constant = (sysPanelWidth - 32) / 2 }
         var sz = sysPopover.contentSize
@@ -3998,6 +8761,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             armOutsideClickWatch()
         }
         startSysSampling()
+    }
+
+    // MARK: - dev79 external-drive monitor (DiskArbitration, event-only)
+
+    private func startExtDriveMonitor() {
+        guard daSession == nil, let session = DASessionCreate(kCFAllocatorDefault) else { return }
+        daSession = session
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        DARegisterDiskAppearedCallback(session, nil, qmDiskAppeared, ctx)
+        DARegisterDiskDisappearedCallback(session, nil, qmDiskDisappeared, ctx)
+        DARegisterDiskDescriptionChangedCallback(session, nil, nil, qmDiskDescChanged, ctx)
+        DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        logLine("extdrive monitor on")
+    }
+
+    /// One entry per external volume seen this session, keyed by
+    /// volume UUID (BSD name as fallback). Entries are never removed:
+    /// an ejected or unmounted volume stays listed, lamp off.
+    fileprivate func noteExtDisk(_ disk: DADisk, disappeared: Bool) {
+        guard let desc = DADiskCopyDescription(disk) as? [String: Any] else { return }
+        if (desc[kDADiskDescriptionDeviceInternalKey as String] as? Bool) == true { return }
+        guard let name = desc[kDADiskDescriptionVolumeNameKey as String] as? String, !name.isEmpty else { return }
+        if (desc[kDADiskDescriptionVolumeMountableKey as String] as? Bool) == false { return }
+        let id: String
+        if let uuid = desc[kDADiskDescriptionVolumeUUIDKey as String] as? UUID {
+            id = uuid.uuidString
+        } else if let bsd = desc[kDADiskDescriptionMediaBSDNameKey as String] as? String {
+            id = bsd
+        } else { return }
+        let mounted = !disappeared && desc[kDADiskDescriptionVolumePathKey as String] != nil
+        if let i = extDrives.firstIndex(where: { $0.id == id }) {
+            if extDrives[i].name == name && extDrives[i].mounted == mounted { return }
+            extDrives[i].name = name
+            extDrives[i].mounted = mounted
+        } else {
+            extDrives.append((id: id, name: name, mounted: mounted))
+        }
+        logLine("extdrive \(name) mounted=\(mounted)")
+        rebuildExtDrives()
+    }
+
+    private func rebuildExtDrives() {
+        for v in extDriveBox.arrangedSubviews { extDriveBox.removeArrangedSubview(v); v.removeFromSuperview() }
+        if extDrives.isEmpty {
+            let l = NSTextField(labelWithString: L("未连接"))
+            l.font = NSFont.systemFont(ofSize: 11.5); l.textColor = .secondaryLabelColor
+            extDriveBox.addArrangedSubview(l)
+        } else {
+            for d in extDrives { extDriveBox.addArrangedSubview(extDriveChip(d)) }
+        }
+        if sysPopover.isShown { syncPanelSize(sysPopover) }
+    }
+
+    private func extDriveChip(_ d: (id: String, name: String, mounted: Bool)) -> NSView {
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 4
+        dot.layer?.backgroundColor = (d.mounted ? NSColor.systemGreen : NSColor.tertiaryLabelColor).cgColor
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        dot.heightAnchor.constraint(equalToConstant: 8).isActive = true
+        let name = TipTextField.makeLabel(d.name)
+        name.font = NSFont.systemFont(ofSize: 11.5)
+        name.textColor = d.mounted ? .labelColor : .secondaryLabelColor
+        name.lineBreakMode = .byTruncatingTail
+        let chip = NSStackView(views: [dot, name])
+        chip.orientation = .horizontal; chip.alignment = .centerY; chip.spacing = 5
+        return chip
     }
 
     @objc private func sysRefreshNow() { takeSysSample() }
@@ -4665,35 +9496,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     @objc private func refreshCodexNow() { fetchCodex(); fetchCredits(); computeStats() }
     @objc private func refreshClaudeNow() { fetchClaude() }
+
+    /// Full usage refresh (dev90), shared by the settings usage
+    /// page button and the widget's interactive refresh intent.
+    /// Refetches every Muse account and Codex (usage + reset
+    /// credits), recomputes local Codex stats, force-syncs
+    /// today's daily rows, then force-writes the widget snapshot
+    /// and reloads timelines even if the numbers did not move.
+    /// Concurrent requests coalesce onto the in-flight refresh;
+    /// failures are collected and reported, never swallowed.
+    private func refreshUsage(source: String, completion: ((String?) -> Void)? = nil) {
+        if usageRefreshInFlight {
+            if let completion { usageRefreshCompletions.append(completion) }
+            cookieWC?.setUsageRefreshState(busy: true, message: L("正在刷新…"))
+            logLine("usage refresh coalesced source=\(source)")
+            return
+        }
+        usageRefreshInFlight = true
+        if let completion { usageRefreshCompletions.append(completion) }
+        cookieWC?.setUsageRefreshState(busy: true, message: L("正在刷新…"))
+        logLine("usage refresh started source=\(source)")
+        var failures: [String] = []
+        let group = DispatchGroup()
+        group.enter()
+        fetchClaude { err in
+            if let err { failures.append("Muse：" + err) }
+            group.leave()
+        }
+        group.enter()
+        fetchCodex { err in
+            if let err { failures.append("Codex：" + err) }
+            group.leave()
+        }
+        group.enter()
+        fetchCredits { err in
+            if let err { failures.append("Codex：" + err) }
+            group.leave()
+        }
+        group.enter()
+        computeStats { _ in group.leave() }
+        group.notify(queue: .main) { [weak self] in
+            guard let self else { return }
+            self.syncDailyUsageToday()
+            self.updateClaudeUI()
+            self.updateCodexUI()
+            self.cookieWC?.reloadUsageSections()
+            self.writeWidgetSnapshot(force: true)
+            self.usageRefreshInFlight = false
+            let message = failures.isEmpty ? nil : failures.joined(separator: "；")
+            logLine("usage refresh finished source=\(source) failures=\(failures.count)")
+            let df = DateFormatter(); df.dateFormat = "HH:mm"
+            if let message {
+                self.cookieWC?.setUsageRefreshState(
+                    busy: false, message: L("刷新失败：%@", message), isError: true)
+            } else {
+                self.cookieWC?.setUsageRefreshState(
+                    busy: false, message: L("已刷新 %@", df.string(from: Date())))
+            }
+            let completions = self.usageRefreshCompletions
+            self.usageRefreshCompletions = []
+            for done in completions { done(message) }
+        }
+    }
     @objc private func quitApp() { NSApp.terminate(nil) }
 
     /// One language row for a panel footer: label + language popup.
     /// Changing it stores qm_lang and relaunches, so every label —
     /// including the ones built once at launch — comes up translated.
-    private func makeLangRow(_ pop: NSPopUpButton) -> NSStackView {
-        pop.removeAllItems()
-        for t in [L("跟随系统"), "中文", "English", "日本語"] {
-            pop.menu?.addItem(NSMenuItem(title: t, action: nil, keyEquivalent: ""))
-        }
-        let codes = ["auto", "zh", "en", "ja"]
-        pop.selectItem(at: codes.firstIndex(of: UserDefaults.standard.string(forKey: "qm_lang") ?? "auto") ?? 0)
-        pop.target = self
-        pop.action = #selector(langPopChanged(_:))
-        pop.font = NSFont.systemFont(ofSize: 12)
-        let lab = NSTextField(labelWithString: L("语言"))
-        lab.font = NSFont.systemFont(ofSize: 11.5)
-        let row = NSStackView(views: [lab, flexSpacer(), pop])
-        row.orientation = .horizontal; row.spacing = 8; row.alignment = .centerY
-        row.widthAnchor.constraint(equalToConstant: 252).isActive = true
-        return row
-    }
-
-    @objc private func langPopChanged(_ sender: NSPopUpButton) {
-        let codes = ["auto", "zh", "en", "ja"]
-        let i = sender.indexOfSelectedItem
-        if codes.indices.contains(i) { setLanguageAndRelaunch(codes[i]) }
-    }
-
     private func setLanguageAndRelaunch(_ code: String) {
         if (UserDefaults.standard.string(forKey: "qm_lang") ?? "auto") == code { return }
         UserDefaults.standard.set(code, forKey: "qm_lang")
@@ -4780,11 +9649,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private func deleteClaudeAccount(at index: Int) {
         var list = claudeAccounts()
         guard list.count > 1, list.indices.contains(index) else { return }
-        if webWCs[index] != nil { webWCs[index]?.close(); webWCs[index] = nil; webStamps[index] = nil }
+        if webWCs[index] != nil { releaseWebWindow(index) }
         let removed = list.remove(at: index)
         saveClaudeAccounts(list)
         let d = UserDefaults.standard
-        for prefix in ["qm_cookie_", "qm_cookie_mode_", "qm_chrome_profile_", "qm_claude_name_", "qm_claude_surface_", "qm_claude_links_"] {
+        for prefix in ["qm_cookie_", "qm_cookie_mode_", "qm_chrome_profile_", "qm_claude_name_", "qm_claude_surface_", "qm_claude_links_", "qm_claude_plan_", "qm_claude_last_web_activity_", "qm_claude_expiry_reminded_for_", "qm_claude_signedout_notified_for_"] {
             d.removeObject(forKey: prefix + removed.id)
         }
         if let uuid = UUID(uuidString: removed.storeID) {
@@ -4797,8 +9666,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         fetchClaude()
     }
 
-    @objc private func openCookieWindow() {
+    // MARK: Desktop widget snapshot (dev88)
+    //
+    // The widget extension only reads; this writer publishes a
+    // snapshot into the App Group container whenever the data
+    // behind it changes and asks WidgetCenter to reload. Called
+    // from the two UI refresh paths (which run on every fetch);
+    // the content compare keeps hover-driven refreshes from
+    // rewriting or burning reload budget. In the public ad-hoc
+    // build qmWidgetGroupID is nil and this is a no-op.
+    private var lastWidgetSnapshot: QMWidgetSnapshot?
+
+    private func writeWidgetSnapshot(force: Bool = false) {
+        guard let gid = qmWidgetGroupID,
+              let dir = FileManager.default
+                .containerURL(forSecurityApplicationGroupIdentifier: gid)
+        else {
+            if force {
+                WidgetCenter.shared.reloadAllTimelines()
+                logLine("widget snapshot forced reload (no app group)")
+            }
+            return
+        }
+        let today = loadDailyUsage()[qmDayString()]
+        var accounts: [QMWidgetSnapshot.Account] = []
+        for i in claudeAccounts().indices {
+            let id = claudeAccountID(at: i) ?? "\(i)"
+            let u = claudeUsages.indices.contains(i) ? claudeUsages[i] : nil
+            accounts.append(QMWidgetSnapshot.Account(
+                name: claudeAccountDisplayName(i),
+                remaining: u?.remaining,
+                resetsAt: u?.resetsAt?.timeIntervalSince1970,
+                poolLeftTokens: u?.topupLeftTokens,
+                poolUsedPct: u?.topupUsedPct,
+                todayUSD: today?.claude[id]?.cost ?? 0,
+                colorIndex: i))
+        }
+        let points = dailyUsagePoints(range: 7)
+        let snap = QMWidgetSnapshot(
+            updatedAt: Date().timeIntervalSince1970,
+            lang: currentLang.rawValue,
+            primaryIndex: claudePrimary,
+            accounts: accounts,
+            codexTodayUSD: todayStat.cost,
+            codexTodayTokens: todayStat.tokens,
+            todayTotalUSD: points.last { $0.day == qmDayString() }?.total ?? 0,
+            daily: points.map { QMWidgetSnapshot.Day(day: $0.day, total: $0.total) })
+        var cmp = snap
+        cmp.updatedAt = 0
+        if !force, cmp == lastWidgetSnapshot { return }
+        lastWidgetSnapshot = cmp
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        guard let data = try? enc.encode(snap) else { return }
+        do {
+            try data.write(to: dir.appendingPathComponent("snapshot.json"), options: .atomic)
+            WidgetCenter.shared.reloadAllTimelines()
+            logLine("widget snapshot written accounts=\(accounts.count) todayTotal=\(String(format: "%.2f", snap.todayTotalUSD)) force=\(force)")
+        } catch {
+            logLine("widget snapshot write failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Open the settings window, optionally landing on a page
+    /// (0 general / 1 usage / 2 digest / 3 accounts). A visible
+    /// window is reused and switched, not recreated, so a digest
+    /// notification click lands on the history without losing
+    /// the window's place.
+    private func openCookieWindow(page: Int? = nil) {
         claudePopover.performClose(nil)
+        codexPopover.performClose(nil)
+        sysPopover.performClose(nil)
+        if let page, let wc = cookieWC, wc.window?.isVisible == true {
+            NSApp.activate(ignoringOtherApps: true)
+            wc.showWindow(nil)
+            wc.window?.makeKeyAndOrderFront(nil)
+            wc.selectSettingsPage(page)
+            return
+        }
+        backfillDailyUsageFromDigest()
+        syncDailyUsageToday()
+        computeStats()
         let wc = CookieWindowController()
         wc.onSave = { [weak self] entries in
             for (i, e) in entries.enumerated() {
@@ -4826,10 +9774,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             }
         }
         wc.onPrefsChanged = { [weak self] in self?.updateCodexUI(); self?.updateClaudeUI(); self?.evaluateBarRung(); self?.updateExtBrightWatcher() }
+        wc.liveClaudeUsageProvider = { [weak self] in self?.claudeUsages ?? [] }
+        wc.liveCodexUsageProvider = { [weak self] in self?.codexUsage }
+        wc.onRefreshUsage = { [weak self] done in
+            guard let self else { done(L("用量刷新不可用")); return }
+            self.refreshUsage(source: "settings", completion: done)
+        }
+        wc.onIconVisibilityChanged = { [weak self] in self?.applyIconVisibility(); self?.evaluateBarRung() }
+        wc.onWebKeepAliveChanged = { [weak self] on in
+            guard let self = self, !on else { return }
+            // Turning keep-alive off releases every hidden window
+            // now; visible ones release on their next close.
+            for (slot, w) in Array(self.webWCs) where w.isKeptHidden {
+                logLine("Muse webview slot \(slot + 1) released (keep-alive off)")
+                self.releaseWebWindow(slot)
+            }
+        }
         cookieWC = wc
         NSApp.activate(ignoringOtherApps: true)
         wc.showWindow(nil)
         wc.window?.makeKeyAndOrderFront(nil)
+        if let page { wc.selectSettingsPage(page) }
     }
 
     /// Idle self-usage for the gauge item's hover tooltip: what the app
@@ -5256,8 +10221,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         syncExternalBrightness()
         recordTotals(now: now)
         updateSelfIdle(now: now)
-        let museDue = claudeAccounts().indices.contains { hasCookie($0) && now.timeIntervalSince(lastClaudeFetch[$0]) >= 1800 }
+        // dev102: minute-level sampling while active (a web
+        // window open, or consumption moved in the last 15 min)
+        // so percentUsed deltas attribute to the right day/hour;
+        // idle cadence unchanged at 30 min. Rides the existing
+        // 30s scheduler tick — no new timer, no resident cost
+        // beyond the fetches themselves while active.
+        let claudeActive = webWCs.values.contains { $0.window?.isVisible == true }
+            || now.timeIntervalSince(lastClaudeDeltaAt) < 900
+        if claudeActive != claudeFastLane {
+            claudeFastLane = claudeActive
+            logLine("claude fetch lane: \(claudeActive ? "active 60s" : "idle 1800s")")
+        }
+        let claudeInterval: TimeInterval = claudeActive ? 60 : 1800
+        let museDue = claudeAccounts().indices.contains { hasCookie($0) && now.timeIntervalSince(lastClaudeFetch[$0]) >= claudeInterval }
         if museDue { fetchClaude() }
+        checkClaudeSessionExpiry(now: now)
         let active = newestCodexActivity().map { now.timeIntervalSince($0) < 180 } ?? false
         // 60 s fast lane OFF since 2026-11-18 (user: Codex rarely
         // used now); Codex fetches ride the 30 min cadence until the
@@ -5271,14 +10250,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         checkDigest(now: now)
     }
 
-    private func fetchCodex() {
-        if codexFetching { return }
+    private func fetchCodex(completion: ((String?) -> Void)? = nil) {
+        if codexFetching {
+            if let completion { codexFetchWaiters.append(completion) }
+            return
+        }
         codexFetching = true
         lastCodexFetch = Date()
         codexClient.fetchUsage { [weak self] outcome in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.codexFetching = false
+                var fetchError: String?
                 switch outcome {
                 case .ok(let u):
                     self.codexUsage = u; self.codexStatus = L("正常")
@@ -5302,49 +10285,110 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                     self.checkWindow(key: "codex-weekly", name: L("Codex 每周额度"), remaining: u.weeklyRemaining)
                 case .noAuth:
                     self.codexUsage = nil; self.codexStatus = L("未找到 Codex 登录文件（~/.codex/auth.json）")
+                    fetchError = self.codexStatus
                     logLine("codex: no auth file")
                 case .expired:
                     self.codexStatus = L("登录已过期，用一次 Codex 后自动恢复")
+                    fetchError = self.codexStatus
                     logLine("codex: token expired")
                 case .failed(let m):
                     self.codexStatus = L("出错：%@", m)
+                    fetchError = self.codexStatus
                     logLine("codex failed: \(m)")
                 }
                 self.updateCodexUI()
+                let waiters = self.codexFetchWaiters
+                self.codexFetchWaiters = []
+                completion?(fetchError)
+                for done in waiters { done(fetchError) }
             }
         }
     }
 
-    private func fetchCredits() {
-        if creditsFetching { return }
+    private func fetchCredits(completion: ((String?) -> Void)? = nil) {
+        if creditsFetching {
+            if let completion { creditsFetchWaiters.append(completion) }
+            return
+        }
         creditsFetching = true
         lastCreditsFetch = Date()
         codexClient.fetchResetCredits { [weak self] credits in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.creditsFetching = false
+                var fetchError: String?
                 if let credits = credits {
                     self.codexCredits = credits
                     let statuses = credits.map { $0.status }.joined(separator: ",")
                     logLine("credits n=\(credits.count) statuses=[\(statuses)]")
                     self.checkCreditExpiry()
+                } else {
+                    fetchError = L("Codex 重置券刷新失败")
+                    logLine("credits refresh failed")
                 }
                 self.updateCodexUI()
+                let waiters = self.creditsFetchWaiters
+                self.creditsFetchWaiters = []
+                completion?(fetchError)
+                for done in waiters { done(fetchError) }
             }
         }
     }
 
-    private func fetchClaude() {
-        let idx = claudeAccounts().indices
-        for i in idx where hasCookie(i) { fetchClaudeAccount(i) }
-        if idx.allSatisfy({ !hasCookie($0) }), claudeStatuses.indices.contains(claudePrimary) {
-            claudeStatuses[claudePrimary] = L("未设置 Cookie：点我后选「设置 Cookie…」")
-            updateClaudeUI()
+    private func fetchClaude(completion: ((String?) -> Void)? = nil) {
+        let idx = claudeAccounts().indices.filter { hasCookie($0) }
+        if idx.isEmpty {
+            if claudeStatuses.indices.contains(claudePrimary) {
+                claudeStatuses[claudePrimary] = L("未设置 Cookie：点我后选「设置 Cookie…」")
+                updateClaudeUI()
+            }
+            completion?(L("没有可刷新的 Muse 账号"))
+            return
+        }
+        guard let completion else {
+            for i in idx { fetchClaudeAccount(i) }
+            return
+        }
+        var failures: [String] = []
+        var errors: [String] = []
+        let group = DispatchGroup()
+        for i in idx {
+            group.enter()
+            let name = claudeName(i)
+            fetchClaudeAccount(i) { err in
+                if let err { failures.append("\(name)：\(err)"); errors.append(err) }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            // dev110: when every account fails the same way (site
+            // redeploy), say so once instead of a five-account wall
+            // whose first name changes with completion order.
+            if errors.count == idx.count, Set(errors).count == 1, let only = errors.first {
+                completion(L("全部账号：%@", only))
+            } else {
+                completion(failures.isEmpty ? nil : failures.joined(separator: "；"))
+            }
         }
     }
 
-    private func fetchClaudeAccount(_ i: Int) {
-        guard claudeClients.indices.contains(i), !claudeFetching[i] else { return }
+    private func drainClaudeFetchWaiters(_ i: Int, error: String?,
+                                         completion: ((String?) -> Void)?) {
+        let waiters = claudeFetchWaiters[i] ?? []
+        claudeFetchWaiters[i] = []
+        completion?(error)
+        for done in waiters { done(error) }
+    }
+
+    private func fetchClaudeAccount(_ i: Int, completion: ((String?) -> Void)? = nil) {
+        guard claudeClients.indices.contains(i) else {
+            completion?(L("没有可刷新的 Muse 账号"))
+            return
+        }
+        if claudeFetching[i] {
+            if let completion { claudeFetchWaiters[i, default: []].append(completion) }
+            return
+        }
         if claudeCookieMode(i) == "web" {
             // Refresh the fetch cookie from the account's own web
             // window first, then run the normal fetch.
@@ -5352,7 +10396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             harvestWebCookie(slot: i) { [weak self] found in
                 guard let self = self else { return }
                 self.claudeFetching[i] = false
-                if found { self.fetchClaudeAccountNow(i) }
+                if found { self.fetchClaudeAccountNow(i, completion: completion) }
                 else if let id = claudeAccountID(at: i),
                         !(UserDefaults.standard.string(forKey: claudeCookieKey(id)) ?? "").isEmpty {
                     // The account's data store reads empty until a
@@ -5366,21 +10410,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                     // (dev48). If it has truly expired, the fetch
                     // fails auth and the healer path asks for the
                     // window again, exactly as before.
-                    self.fetchClaudeAccountNow(i)
+                    self.fetchClaudeAccountNow(i, completion: completion)
                 }
                 else {
                     self.claudeUsages[i] = nil
                     self.claudeStatuses[i] = L("未在网页窗登录")
                     self.updateClaudeUI()
+                    self.drainClaudeFetchWaiters(i, error: self.claudeStatuses[i],
+                                                 completion: completion)
                 }
             }
             return
         }
-        fetchClaudeAccountNow(i)
+        fetchClaudeAccountNow(i, completion: completion)
     }
 
-    private func fetchClaudeAccountNow(_ i: Int) {
-        if claudeFetching[i] { return }
+    private func fetchClaudeAccountNow(_ i: Int, completion: ((String?) -> Void)? = nil) {
+        if claudeFetching[i] {
+            if let completion { claudeFetchWaiters[i, default: []].append(completion) }
+            return
+        }
         claudeFetching[i] = true
         lastClaudeFetch[i] = Date()
         let label = claudeName(i)
@@ -5388,25 +10437,293 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.claudeFetching[i] = false
+                var fetchError: String?
                 switch outcome {
                 case .ok(let u):
                     self.claudeUsages[i] = u; self.claudeStatuses[i] = L("正常")
-                    logLine("Muse[\(i + 1)] ok used=\(Int(u.percentUsed))%" + (u.topupLeftTokens.map { " pool=\(Int($0))" } ?? ""))
+                    self.signedOutSlots.remove(i)
+                    self.noteClaudeDaily(i, u)
+                    logLine("Muse[\(i + 1)] ok used=\(Int(u.percentUsed))%" + (u.topupLeftTokens.map { " pool=\(Int($0)) poolSrc=\(u.poolSource ?? "?")" } ?? ""))
                     self.checkWindow(key: "claude-weekly-\(i + 1)", name: L("Muse %@ 每周额度", label), remaining: u.remaining)
+                    self.maybePingClaudeSession(slot: i)
                 case .noCookie:
                     self.claudeStatuses[i] = L("未设置 Cookie")
+                    fetchError = self.claudeStatuses[i]
                 case .signedOut:
-                    self.claudeUsages[i] = nil; self.claudeStatuses[i] = L("登录已过期：重新粘贴 Cookie")
+                    self.claudeUsages[i] = nil
+                    self.claudeStatuses[i] = claudeCookieMode(i) == "web"
+                        ? L("登录已过期：打开网页窗重新登录")
+                        : L("登录已过期：重新粘贴 Cookie")
+                    fetchError = self.claudeStatuses[i]
                     logLine("Muse[\(i + 1)]: signed out")
+                    if self.signedOutSlots.insert(i).inserted {
+                        self.notifyClaudeSignedOut(slot: i, label: label)
+                    }
                 case .failed(let m):
                     self.claudeStatuses[i] = L("出错：%@", m)
+                    fetchError = self.claudeStatuses[i]
                     logLine("Muse[\(i + 1)] failed: \(m)")
+                    if m == "HTTP 0" { self.lastNetworkOutageAt = Date() }
                 }
                 self.updateClaudeUI()
+                self.drainClaudeFetchWaiters(i, error: fetchError, completion: completion)
             }
         }
     }
 
+    // MARK: - Daily Muse usage accumulator (dev80)
+    //
+    // The digest wants a money figure for Muse accounts, but the
+    // server reports the weekly quota only as a percentage. This
+    // accumulator rides the existing fetch path (no new timers):
+    // every successful fetch diffs percentUsed and the top-up
+    // pool balance against the day's last reading and banks the
+    // deltas. A fetch that changes nothing writes nothing.
+
+    // MARK: Raw fetch snapshots (dev102)
+    //
+    // Every successful fetch appends one raw reading per account
+    // (time, percentUsed, resetsAt, pool balance, pool source)
+    // under qm_claude_snapshots_v1, pruned to 35 days. Deltas are
+    // computed between adjacent snapshots, so a reset crossing or
+    // a pool grant inside a gap is detected and the day is marked
+    // a lower bound ("+") instead of silently undercounting.
+
+    private func loadClaudeSnapshots() -> [String: [[Double]]] {
+        guard let data = UserDefaults.standard.data(forKey: "qm_claude_snapshots_v1"),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: [[NSNumber]]]
+        else { return [:] }
+        return raw.mapValues { $0.map { $0.map { $0.doubleValue } } }
+    }
+
+    /// Append one reading; returns the previous reading, if any.
+    /// Row: [ts, percentUsed, resetsAt|0, pool|-1, src 1=label 0=counter]
+    private func appendClaudeSnapshot(id: String, _ u: ClaudeUsage) -> [Double]? {
+        var all = loadClaudeSnapshots()
+        var rows = all[id] ?? []
+        let prev = rows.last
+        rows.append([Date().timeIntervalSince1970, u.percentUsed,
+                     u.resetsAt?.timeIntervalSince1970 ?? 0,
+                     u.topupLeftTokens ?? -1,
+                     u.poolSource == "label" ? 1 : 0])
+        let cutoff = Date().timeIntervalSince1970 - 35 * 86400
+        rows = rows.filter { $0[0] >= cutoff }
+        if rows.count > 6000 { rows = Array(rows.suffix(6000)) }
+        all[id] = rows
+        if let data = try? JSONSerialization.data(withJSONObject: all) {
+            UserDefaults.standard.set(data, forKey: "qm_claude_snapshots_v1")
+        }
+        return prev
+    }
+
+    private func loadClaudeDaily() -> [String: ClaudeDailyEntry] {
+        guard let data = UserDefaults.standard.data(forKey: kClaudeDailyKey),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else { return [:] }
+        var out: [String: ClaudeDailyEntry] = [:]
+        for (id, r) in raw {
+            var e = ClaudeDailyEntry()
+            e.day = r["day"] as? String ?? ""
+            e.lastPct = (r["lastPct"] as? NSNumber)?.doubleValue
+            e.lastPool = (r["lastPool"] as? NSNumber)?.doubleValue
+            e.weekPct = (r["weekPct"] as? NSNumber)?.doubleValue ?? 0
+            e.poolTokens = (r["poolTokens"] as? NSNumber)?.doubleValue ?? 0
+            e.unknownGap = (r["unknownGap"] as? NSNumber)?.boolValue ?? false
+            out[id] = e
+        }
+        return out
+    }
+
+    private func saveClaudeDaily(_ all: [String: ClaudeDailyEntry]) {
+        var raw: [String: [String: Any]] = [:]
+        for (id, e) in all {
+            var r: [String: Any] = ["day": e.day, "weekPct": e.weekPct, "poolTokens": e.poolTokens]
+            if e.unknownGap { r["unknownGap"] = true }
+            if let v = e.lastPct { r["lastPct"] = v }
+            if let v = e.lastPool { r["lastPool"] = v }
+            raw[id] = r
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: raw) {
+            UserDefaults.standard.set(data, forKey: kClaudeDailyKey)
+        }
+    }
+
+    private func todayString() -> String {
+        let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
+        return df.string(from: Date())
+    }
+
+    /// Bank one successful fetch into today's totals. A reading
+    /// below the day's last percent means the weekly quota reset
+    /// in between: the new percent itself is the delta. Pool
+    /// gains (grants, purchases) never subtract.
+    private func noteClaudeDaily(_ i: Int, _ u: ClaudeUsage) {
+        guard let id = claudeAccountID(at: i) else { return }
+        var all = loadClaudeDaily()
+        var e = all[id] ?? ClaudeDailyEntry()
+        let today = todayString()
+        var changed = false
+        if e.day != today {
+            // Finalize the previous day's row before the accumulator
+            // resets, so yesterday keeps its full totals (dev84).
+            if !e.day.isEmpty {
+                recordDailyClaudeUsage(
+                    day: e.day, id: id, name: claudeName(i),
+                    weekPct: e.weekPct, poolTokens: e.poolTokens,
+                    cost: claudeEstimate(i, weekPct: e.weekPct, poolTokens: e.poolTokens),
+                    unknownGap: e.unknownGap)
+            }
+            e = ClaudeDailyEntry(); e.day = today; changed = true
+        }
+        // dev102: delta against the previous raw snapshot.
+        let prev = appendClaudeSnapshot(id: id, u)
+        var moved = false
+        if let prev, prev.count >= 5 {
+            let prevPct = prev[1]
+            let resetCrossed = (prev[2] > 0 && (u.resetsAt?.timeIntervalSince1970 ?? 0) > prev[2] + 60)
+                || u.percentUsed < prevPct
+            if resetCrossed {
+                // Only the post-reset part is visible; whatever was
+                // used before the reset inside the gap is unknown.
+                if u.percentUsed > 0 { e.weekPct += u.percentUsed; moved = true }
+                if prevPct < 100, !e.unknownGap { e.unknownGap = true; changed = true }
+            } else if u.percentUsed > prevPct {
+                e.weekPct += u.percentUsed - prevPct; moved = true
+            }
+            if let pool = u.topupLeftTokens, prev[3] >= 0 {
+                if prev[3] - pool > 0 { e.poolTokens += prev[3] - pool; moved = true }
+                else if pool > prev[3], !e.unknownGap {
+                    // A grant/purchase inside the gap can mask pool
+                    // consumption: the day is a lower bound.
+                    e.unknownGap = true; changed = true
+                }
+            }
+        } else if let last = e.lastPct {
+            // First snapshot ever: fall back to the day's last
+            // reading so the upgrade day does not lose its delta.
+            let d = u.percentUsed >= last ? u.percentUsed - last : u.percentUsed
+            if d > 0 { e.weekPct += d; moved = true }
+            if let pool = u.topupLeftTokens, let lastPool = e.lastPool, lastPool - pool > 0 {
+                e.poolTokens += lastPool - pool; moved = true
+            }
+        }
+        if moved { changed = true; lastClaudeDeltaAt = Date() }
+        noteCalibration(i, id: id, u, prev: prev)
+        if e.lastPct != u.percentUsed { e.lastPct = u.percentUsed; changed = true }
+        if let pool = u.topupLeftTokens, e.lastPool != pool { e.lastPool = pool; changed = true }
+        all[id] = e
+        if changed { saveClaudeDaily(all) }
+        syncDailyClaudeUsage(i, force: false)
+    }
+
+    /// dev102 layer-2 calibration anchors, riding the fetch path.
+    /// Two signals, both logged and persisted, zero resident cost:
+    /// 1. The server's remaining-token label (usageRowValueLabel)
+    ///    at percentUsed p implies the true weekly total
+    ///    remaining / (1 - p/100); a sane reading is stored per
+    ///    account and claudeEstimate uses it over the plan table.
+    /// 2. percentUsed at 100 with the pool starting to drain is
+    ///    the quota-exhaustion anchor: recorded once per reset
+    ///    cycle so the crossing can be audited against snapshots.
+    private func noteCalibration(_ i: Int, id: String, _ u: ClaudeUsage, prev: [Double]?) {
+        if let left = u.tokensLeftText,
+           let caps = regexFirst("([0-9][0-9,.]*)\\s*(B|M|K|亿|万)?\\s*tokens", in: left),
+           let num = Double(caps[1].replacingOccurrences(of: ",", with: "")) {
+            let mult: Double = ["B": 1e9, "亿": 1e8, "M": 1e6, "万": 1e4, "K": 1e3][caps[2]] ?? 1
+            let remaining = num * mult
+            let p = u.percentUsed
+            if remaining > 0, p >= 1, p <= 95 {
+                let weekly = remaining / (1 - p / 100)
+                if weekly > 10_000_000, weekly < 10_000_000_000 {
+                    let key = "qm_claude_weekly_calibrated_" + id
+                    let old = UserDefaults.standard.double(forKey: key)
+                    if old == 0 || abs(weekly - old) / old > 0.02 {
+                        UserDefaults.standard.set(weekly, forKey: key)
+                        logLine("calibration acct=\(i + 1) weeklyTokens=\(Int(weekly)) from label remaining=\(Int(remaining)) pct=\(Int(p)) 1pct=\(Int(weekly / 100))")
+                    }
+                }
+            }
+        }
+        if u.percentUsed >= 100, let prev, prev.count >= 5,
+           let pool = u.topupLeftTokens, prev[3] > pool {
+            let cycle = Int(u.resetsAt?.timeIntervalSince1970 ?? 0)
+            let key = "qm_claude_calib_anchor_" + id
+            if UserDefaults.standard.integer(forKey: key) != cycle {
+                UserDefaults.standard.set(cycle, forKey: key)
+                logLine("calibration anchor acct=\(i + 1) pct=100 poolDraining pool=\(Int(pool)) poolSrc=\(u.poolSource ?? "?") resetsAt=\(cycle)")
+            }
+        }
+    }
+
+    private func claudeEstimate(_ i: Int, weekPct: Double, poolTokens: Double) -> Double {
+        // dev102 calibration: a measured weekly total (from the
+        // server's remaining-token label, see noteCalibration)
+        // replaces the plan-table assumption for this account.
+        var weekly = claudePlanWeeklyTokens[claudePlan(i)] ?? 100_000_000
+        if let id = claudeAccountID(at: i) {
+            let cal = UserDefaults.standard.double(forKey: "qm_claude_weekly_calibrated_" + id)
+            if cal > 0 { weekly = cal }
+        }
+        let tokens = weekPct / 100 * weekly + poolTokens
+        return tokens / 1_000_000 * claudeBlendedUSDPerMillion
+    }
+
+    /// Mirror one account's banked today into the daily usage
+    /// store. Changed-only writes, at most once a minute per
+    /// account unless forced (settings open, digest send).
+    private func syncDailyClaudeUsage(_ i: Int, force: Bool) {
+        guard let id = claudeAccountID(at: i) else { return }
+        let today = todayString()
+        if !force, let last = lastDailyUsageSync[id],
+           Date().timeIntervalSince(last) < 60,
+           loadDailyUsage()[today]?.claude[id] != nil {
+            return
+        }
+        guard let e = loadClaudeDaily()[id], e.day == today else { return }
+        lastDailyUsageSync[id] = Date()
+        let changed = recordDailyClaudeUsage(
+            day: today, id: id, name: claudeName(i),
+            weekPct: e.weekPct, poolTokens: e.poolTokens,
+            cost: claudeEstimate(i, weekPct: e.weekPct, poolTokens: e.poolTokens),
+            unknownGap: e.unknownGap)
+        if changed { cookieWC?.reloadUsageSections() }
+    }
+
+    /// Force-sync every account plus Codex's today row.
+    private func syncDailyUsageToday() {
+        for i in claudeAccounts().indices { syncDailyClaudeUsage(i, force: true) }
+        if statsUpdated != nil {
+            let changed = recordDailyCodexUsage(
+                day: todayString(), tokens: todayStat.tokens,
+                cost: todayStat.cost, overwrite: true)
+            if changed { cookieWC?.reloadUsageSections() }
+        }
+    }
+
+    /// Today's banked consumption for one account: weekly percent
+    /// and pool tokens as counted, plus the estimated USD (banked
+    /// percent × the plan's public weekly token total, plus banked
+    /// pool tokens, all at the blended rate).
+    private func claudeTodayDetail(_ i: Int) -> (weekPct: Double, poolTokens: Double, est: Double) {
+        guard let id = claudeAccountID(at: i),
+              let e = loadClaudeDaily()[id], e.day == todayString() else { return (0, 0, 0) }
+        return (e.weekPct, e.poolTokens,
+                claudeEstimate(i, weekPct: e.weekPct, poolTokens: e.poolTokens))
+    }
+
+    // MARK: Digest history (dev81)
+    //
+    // Every sent digest is kept (date + full body, newest first,
+    // 30 days) so the settings page can show past days; the notification
+    // itself is transient. On first run the store seeds itself
+    // from the app's own log, where checkDigest has always left
+    // "digest sent: part | part | ..." lines.
+
+    private func recordDigest(day: String, body: String) {
+        var h = loadDigestHistoryEntries().filter { $0["day"] != day }
+        h.insert(["day": day, "body": body], at: 0)
+        saveDigestHistoryEntries(Array(h.prefix(30)))
+        cookieWC?.reloadUsageSections()
+    }
 
     // MARK: Ping （卡五小时窗口）
 
@@ -5427,35 +10744,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     }
 
     @objc private func pingNow() { runPing(auto: false) }
-
-    @objc private func pingAutoChanged() {
-        let on = pingAuto.state == .on
-        UserDefaults.standard.set(on, forKey: "qm_ping_auto")
-        logLine("ping auto: \(on)")
-    }
-
-    @objc private func pingModeChanged() {
-        let planned = pingModeSeg.selectedSegment == 1
-        UserDefaults.standard.set(planned, forKey: "qm_ping_planned")
-        logLine("ping mode: \(planned ? "planned" : "instant")")
-        applyPlanUI()
-        syncPanelSize(codexPopover)
-    }
-
-    @objc private func pingPlanChanged() {
-        UserDefaults.standard.set(pingPlanHourPop.selectedTag(), forKey: "qm_ping_plan_start")
-        UserDefaults.standard.set(pingPlanWinPop.selectedTag(), forKey: "qm_ping_plan_windows")
-        logLine("ping plan: start=\(pingPlanHourPop.selectedTag()):00 windows=\(pingPlanWinPop.selectedTag())")
-        applyPlanUI()
-    }
-
-    private func applyPlanUI() {
-        let planned = UserDefaults.standard.bool(forKey: "qm_ping_planned")
-        pingPlanRow.isHidden = !planned
-        pingPlanTotal.isHidden = !planned
-        let n = UserDefaults.standard.object(forKey: "qm_ping_plan_windows") as? Int ?? 2
-        pingPlanTotal.stringValue = L("共 %d 小时", n * 5)
-    }
 
     private func threadEntries() -> [(id: String, name: String, updated: Date)] {
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/session_index.jsonl")
@@ -5978,13 +11266,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         updateClaudeUI()
     }
 
-    @objc private func claudeAutoSwitchChanged() {
-        let on = muAutoSwitch.state == .on
-        UserDefaults.standard.set(on, forKey: "qm_claude_autoswitch")
-        logLine("Muse autoswitch: \(on)")
-        if on { updateClaudeUI() }
-    }
-
     /// With auto-switch on: if the primary account is nearly empty and the
     /// other account is clearly healthier, promote the other one.
     private func maybeAutoSwitchClaude() {
@@ -6003,24 +11284,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
                title: L("Muse 主账号已自动切换"),
                body: L("%@ 成为主账号（原主账号仅剩 %d%%）", claudeName(o), Int(pu.remaining.rounded())))
         rebuildClaudeRows()
-    }
-
-    @objc private func pingAutoWeeklyChanged() {
-        let on = pingAutoWeekly.state == .on
-        UserDefaults.standard.set(on, forKey: "qm_ping_auto_weekly")
-        logLine("ping auto weekly: \(on)")
-    }
-
-    @objc private func digestSwitchChanged() {
-        let on = digestSwitch.state == .on
-        UserDefaults.standard.set(on, forKey: "qm_digest_on")
-        logLine("digest on: \(on)")
-    }
-
-    @objc private func digestHourChanged() {
-        let h = digestHourPop.selectedTag()
-        UserDefaults.standard.set(h, forKey: "qm_digest_hour")
-        logLine("digest hour: \(h)")
     }
 
     /// Weekly burn-down forecast from persisted weekly-used samples (48h span).
@@ -6055,33 +11318,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             guard let self = self else { return }
             var parts: [String] = []
+            var claudeLines: [String] = []
+            var total = self.todayStat.cost
+            for i in claudeAccounts().indices where self.hasCookie(i) {
+                if let cu = self.claudeUsages[i] {
+                    let d = self.claudeTodayDetail(i)
+                    total += d.est
+                    if d.est >= 0.01 {
+                        var segs: [String] = []
+                        if d.weekPct > 0 {
+                            let wkTokens = d.weekPct / 100 * (claudePlanWeeklyTokens[claudePlan(i)] ?? 100_000_000)
+                            segs.append(L("今日用 %@ ≈%@", fmtPct(d.weekPct), fmtTokens(Int(wkTokens))))
+                            if d.poolTokens > 0 {
+                                segs.append(L("池 ≈%@", fmtTokens(Int(d.poolTokens))))
+                            }
+                        } else if d.poolTokens > 0 {
+                            segs.append(L("今日池 ≈%@", fmtTokens(Int(d.poolTokens))))
+                        }
+                        segs.append(L("约 %@", fmtMoney(d.est)))
+                        claudeLines.append(L("Muse %@ %@ · 剩 %d%%", claudeName(i),
+                                             segs.joined(separator: " · "),
+                                             Int(cu.remaining.rounded())))
+                    } else {
+                        claudeLines.append(L("Muse %@ 剩 %d%%", claudeName(i), Int(cu.remaining.rounded())))
+                    }
+                }
+            }
+            parts.append(L("今日共约 %@", fmtMoney(total)))
             parts.append(L("Codex 今日 %@ tokens · %@", fmtTokens(self.todayStat.tokens), fmtMoney(self.todayStat.cost)))
             if let u = self.codexUsage {
                 if let s = u.sessionRemaining { parts.append(L("5 小时剩 %d%%", Int(s.rounded()))) }
                 if let w = u.weeklyRemaining { parts.append(L("周剩 %d%%", Int(w.rounded()))) }
             }
-            for i in claudeAccounts().indices where self.hasCookie(i) {
-                if let cu = self.claudeUsages[i] {
-                    parts.append(L("Muse %@ 剩 %d%%", claudeName(i), Int(cu.remaining.rounded())))
-                }
-            }
-            self.notify(id: "digest-\(today)", title: L("额度环每日小结"), body: parts.joined(separator: L("；")))
+            parts += claudeLines
+            self.syncDailyUsageToday()
+            let body = parts.joined(separator: "\n")
+            self.notify(id: "digest-\(today)", title: L("额度环每日小结"), body: body)
+            self.recordDigest(day: today, body: body)
             logLine("digest sent: \(parts.joined(separator: " | "))")
         }
     }
 
-    private func computeStats() {
-        if statsFetching { return }
+    private func computeStats(completion: ((String?) -> Void)? = nil) {
+        if statsFetching {
+            if let completion { statsFetchWaiters.append(completion) }
+            return
+        }
         statsFetching = true
         lastStatsFetch = Date()
-        stats.compute { [weak self] today, week in
+        stats.compute { [weak self] today, week, byDay in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.statsFetching = false
                 self.todayStat = today; self.weekStat = week
                 self.statsUpdated = Date()
+                let merged = mergeDailyCodexUsage(byDay)
+                if merged > 0 {
+                    logLine("daily usage codex merged days=\(merged)")
+                    self.cookieWC?.reloadUsageSections()
+                }
                 logLine("stats today=\(today.tokens) week=\(week.tokens)")
                 self.updateCodexUI()
+                let waiters = self.statsFetchWaiters
+                self.statsFetchWaiters = []
+                completion?(nil)
+                for done in waiters { done(nil) }
             }
         }
     }
@@ -6172,13 +11473,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         cxUpdated.stringValue = L("上次更新 %@", df.string(from: lastCodexFetch))
         let pname = UserDefaults.standard.string(forKey: "qm_ping_thread_name") ?? ""
         pingTarget.stringValue = pname.isEmpty ? L("目标对话：未选择") : L("目标对话：%@", pname)
-        pingAuto.state = UserDefaults.standard.bool(forKey: "qm_ping_auto") ? .on : .off
-        pingAutoWeekly.state = UserDefaults.standard.bool(forKey: "qm_ping_auto_weekly") ? .on : .off
-        pingModeSeg.selectedSegment = UserDefaults.standard.bool(forKey: "qm_ping_planned") ? 1 : 0
-        pingPlanHourPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_ping_plan_start") as? Int ?? 9)
-        pingPlanWinPop.selectItem(withTag: UserDefaults.standard.object(forKey: "qm_ping_plan_windows") as? Int ?? 2)
-        applyPlanUI()
-        digestSwitch.state = UserDefaults.standard.bool(forKey: "qm_digest_on") ? .on : .off
         renderPingHistory()
         cxBurn.isHidden = cxBurn.stringValue.isEmpty
         cxWeekBurn.isHidden = cxWeekBurn.stringValue.isEmpty
@@ -6197,6 +11491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         }
         b.toolTip = (["Codex"] + tip.filter { !$0.isEmpty }).joined(separator: "\n")
         syncPanelSize(codexPopover)
+        writeWidgetSnapshot()
     }
 
     private func claudeExtraText(_ u: ClaudeUsage) -> String {
@@ -6218,11 +11513,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let label = claudeName(i) + (isPrimary ? L("（主账号）") : "") + " · " + (claudeSurface(i) == "app" ? L("应用") : L("网页"))
         let dot: NSColor? = claudeAccounts().indices.filter { hasCookie($0) }.count >= 2 ? claudeDotColor(i) : nil
         if let u = claudeUsages[i] {
+            // dev87: pool mode keeps the weekly recovery
+            // countdown beside the pool line — switching the
+            // display to the pool must not drop when the
+            // weekly quota comes back.
+            let poolMode = u.remaining <= 0 && u.topupLeftTokens != nil
             var sub = resetSub(u.resetsAt)
+            if poolMode, let r = u.resetsAt {
+                sub = L("周额度 %@ 恢复（还有 %@）", fmtReset(r), compactCountdown(r.timeIntervalSinceNow))
+            }
             if let left = u.tokensLeftText { sub += " · \(left)" }
             row.setData(title: label, remaining: u.remaining, sub: sub, dot: dot)
             extra.stringValue = claudeExtraText(u)
-            tip.append(L("%@ 每周剩余 %d%%", label, Int(u.remaining.rounded())) + (u.resetsAt.map { L(" · %@ 重置", fmtReset($0)) } ?? ""))
+            tip.append(L("%@ 每周剩余 %d%%", label, Int(u.remaining.rounded())) + (u.resetsAt.map { L(" · %@ 重置", fmtReset($0)) } ?? "")
+                + (poolMode ? (u.resetsAt.map { L("（还有 %@）", compactCountdown($0.timeIntervalSinceNow)) } ?? "") : ""))
             if !extra.stringValue.isEmpty { tip.append("\(label) \(extra.stringValue)") }
         } else if hasCookie(i) {
             row.setData(title: label, remaining: nil, sub: claudeStatuses[i], dot: dot)
@@ -6254,7 +11558,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let autoSwitchOn = UserDefaults.standard.bool(forKey: "qm_claude_autoswitch")
         guard let u = claudeUsages[i] else { return nil }
         if u.remaining <= 0, !autoSwitchOn, u.topupUsedPct != nil, let poolLeft = u.topupLeftTokens {
-            return L("池") + fmtPoolTokens(poolLeft).replacingOccurrences(of: " ", with: "")
+            var t = L("池") + fmtPoolTokens(poolLeft).replacingOccurrences(of: " ", with: "")
+            if showCountdown, let r = u.resetsAt { t += " " + compactCountdown(r.timeIntervalSinceNow) }
+            return t
         }
         var t = "\(Int(u.remaining.rounded()))%"
         if showCountdown, let r = u.resetsAt { t += " " + compactCountdown(r.timeIntervalSinceNow) }
@@ -6275,7 +11581,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         if let u = claudeUsages[disp], u.remaining <= 0, !autoSwitchOn,
            let poolUsed = u.topupUsedPct, let poolLeft = u.topupLeftTokens {
             b.image = ringIconImage(remaining: 100 - poolUsed, icon: claudeAppIcon, badge: claudeBadge(disp))
-            b.title = L("池") + fmtPoolTokens(poolLeft).replacingOccurrences(of: " ", with: "")
+            var t = L("池") + fmtPoolTokens(poolLeft).replacingOccurrences(of: " ", with: "")
+            if showCountdown, let r = u.resetsAt { t += " " + compactCountdown(r.timeIntervalSinceNow) }
+            b.title = t
             tip.append(L("周额度已用完，菜单栏显示额外池"))
         } else if let u = claudeUsages[disp] {
             b.image = ringIconImage(remaining: u.remaining, icon: claudeAppIcon, badge: claudeBadge(disp))
@@ -6299,7 +11607,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             claudeLinksDirty = false
             rebuildClaudeLinkBoxes()
         }
-        muAutoSwitch.state = UserDefaults.standard.bool(forKey: "qm_claude_autoswitch") ? .on : .off
         let latest = lastClaudeFetch.max() ?? Date.distantPast
         if latest == Date.distantPast {
             muUpdated.stringValue = ""
@@ -6315,6 +11622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         evaluateBarRung()
         b.toolTip = (["Muse (muse.ai)"] + tip.filter { !$0.isEmpty }).joined(separator: "\n")
         syncPanelSize(claudePopover)
+        writeWidgetSnapshot()
     }
 
 }

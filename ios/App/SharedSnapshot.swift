@@ -12,21 +12,30 @@
 import Foundation
 
 struct SnapshotAccount: Codable {
+    /// Account id (a1...) for widget row deep links
+    /// (v0.10.3); optional so snapshots written by older
+    /// versions still decode.
+    var id: String?
     var name: String
     var percentUsed: Double?
     var resetsAt: Double?
     var topupText: String?
     var topupUsedPct: Double?
     var topupLeftShort: String?
+    var todayUSD: Double?
+    var todayPct: Double?
+    var todayPoolTokens: Double?
 }
 
 struct QuotaSnapshot: Codable {
     var accounts: [SnapshotAccount]
     var updatedAt: Double
+    var todayTotalUSD: Double?
+    var last7USD: [Double]?
 }
 
 enum SharedSnapshot {
-    static let literalGroup = "group.local.quotameter.ios"
+    static let literalGroup = "group.example.app"
     private static let fileName = "quota_snapshot.json"
 
     private static let cachedGroupID: String = resolveGroupID()
